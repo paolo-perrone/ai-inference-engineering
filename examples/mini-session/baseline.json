@@ -41,5 +41,8 @@
     "prompt": 0.2,
     "completion": 0.8
   },
-  "rates_dated": "2026-09-03, self-hosted 7B on a 24GB card, amortised"
+  "rates_dated": "2026-09-03, self-hosted 7B on a 24GB card, amortised",
+  "decode_step_ms": 56.77,
+  "ttft_s": 0.394,
+  "steps_run_log": "runs/20261027T223107Z-graphs-pair.json"
 }
