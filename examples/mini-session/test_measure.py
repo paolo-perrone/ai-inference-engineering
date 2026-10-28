@@ -93,6 +93,9 @@ class LiveModes(unittest.TestCase):
         # both engines ran without prefix caching, and only the first had graphs off
         self.assertIn("--no-enable-prefix-caching", off["server_command"])
         self.assertIn("--no-enable-prefix-caching", on["server_command"])
+        # both ignore the model's sampling defaults, so the book's command needs no extra flag
+        for cmd in (off["server_command"], on["server_command"]):
+            self.assertEqual(cmd[cmd.index("--generation-config") + 1], "vllm")
         self.assertIn('{"cudagraph_mode": "NONE"}', off["server_command"])
         self.assertNotIn("--compilation-config", on["server_command"])
         # one warm-up plus 5 timed runs per setting, every one with its own cache salt

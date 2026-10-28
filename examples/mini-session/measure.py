@@ -293,7 +293,12 @@ def _free_port():
 
 
 def start_engine(model, flags, log_path, timeout=1800):
-    """Start `vllm serve` with prefix caching off and wait until /health answers."""
+    """Start `vllm serve` with prefix caching off and wait until /health answers.
+
+    `--generation-config vllm` keeps the model's own sampling defaults out of the run:
+    Qwen2.5's generation_config.json adds a 1.05 repetition penalty, which every request
+    would otherwise inherit on top of its temperature 0.
+    """
     import urllib.request
 
     exe = shutil.which("vllm")
@@ -301,7 +306,7 @@ def start_engine(model, flags, log_path, timeout=1800):
         raise SystemExit("vllm is not on PATH; install the version chapter 2 pins, vllm==0.30.0")
     port = _free_port()
     cmd = [exe, "serve", model, "--host", "127.0.0.1", "--port", str(port),
-           "--no-enable-prefix-caching"] + flags
+           "--no-enable-prefix-caching", "--generation-config", "vllm"] + flags
     log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     url = f"http://127.0.0.1:{port}"
