@@ -269,9 +269,11 @@ def arrival_schedule(traffic, seed):
     define are marked there and listed by `run.py <id> --dry-run`.
     """
     rng = random.Random(seed)
-    ev = [(float(traffic["paste_at_s"]["value"]), "paste", None, 0)]
+    paste_at = float(traffic["paste_at_s"]["value"])
+    ev = [(paste_at, "paste", None, 0)]
     gap = float(traffic["followup_mean_gap_s"]["value"])
     dur = float(traffic["replay_duration_s"]["value"])
+    counts = []
     for s in range(int(traffic["sessions"]["value"])):
         t, i = 0.0, 0
         while True:
@@ -280,6 +282,13 @@ def arrival_schedule(traffic, seed):
                 break
             ev.append((round(t, 3), "followup", s, i))
             i += 1
+        counts.append(i)
+    # One follow-up pinned just after the paste lands, so every run has a follow-up that
+    # queues behind the paste's prefill. On seed 7 the nearest random one arrives about 2 s
+    # before that prefill ends, and the p99 the chapter predicts never shows.
+    pin = float(traffic.get("followup_pinned_after_paste_s", {"value": 0})["value"])
+    if pin > 0:
+        ev.append((round(paste_at + pin, 3), "followup", 0, counts[0]))
     return sorted(ev, key=lambda e: (e[0], e[1], -1 if e[2] is None else e[2]))
 
 

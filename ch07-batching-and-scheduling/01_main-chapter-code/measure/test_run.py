@@ -169,6 +169,16 @@ class Traffic(unittest.TestCase):
         dur = run.val("replay_duration_s")
         self.assertTrue(all(0 < e[0] <= dur for e in a))
 
+    def test_one_followup_is_pinned_behind_the_paste(self):
+        a = lib.arrival_schedule(run.TRAFFIC, 7)
+        paste_at = run.val("paste_at_s")
+        pinned = [e for e in a if e[1] == "followup" and e[0] == paste_at + run.val("followup_pinned_after_paste_s")]
+        self.assertEqual(len(pinned), 1)
+        self.assertEqual(pinned[0][2], 0)
+        # its index is unique within its session, so its tag and token seed collide with no other
+        tags = [(e[2], e[3]) for e in a if e[1] == "followup"]
+        self.assertEqual(len(tags), len(set(tags)))
+
     def test_tile_exact_length(self):
         t = lib.tile([1, 2, 3], 8, rotate=1, header=[9, 9])
         self.assertEqual(t, [9, 9, 2, 3, 1, 2, 3, 1])
