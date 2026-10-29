@@ -41,14 +41,26 @@ def load_model(impl):
     # use_kernels=False keeps hub kernels from replacing the RMSNorm the eager trace counts.
     kw = {"dtype": torch.bfloat16, "device_map": "cuda", "use_kernels": False}
     if impl:
-        kw["attn_implementation"] = impl
+        kw["attn_implementation"] = hub_name(impl)
     model = AutoModelForCausalLM.from_pretrained(common.MODEL, **kw)
     model.eval()
     return model
 
 
+def hub_name(impl):
+    """Without the flash_attn package, transformers 5.17.0 swaps "flash_attention_2" for the hub
+    kernel kernels-community/flash-attn2 itself, and when that kernel fails to load it reports
+    "the package for FlashAttention2 doesn't seem to be installed" in place of the kernel's own
+    error (modeling_utils.py, _check_and_adjust_attn_implementation). Asking for the kernel by
+    name makes the same swap and lets the real error through."""
+    if impl == "flash_attention_2" and importlib.util.find_spec("flash_attn") is None \
+            and importlib.util.find_spec("kernels") is not None:
+        return "kernels-community/flash-attn2"
+    return impl
+
+
 def attn_record(model, requested):
-    return {"requested": requested,
+    return {"requested": requested, "asked_for": hub_name(requested),
             "config_attn_implementation": getattr(model.config, "_attn_implementation", None),
             "flash_attn_installed": importlib.util.find_spec("flash_attn") is not None,
             "kernels_installed": importlib.util.find_spec("kernels") is not None}
@@ -132,6 +144,8 @@ def mode_ablation(a):
             row.update({"oom": True, "error": str(e).splitlines()[0]})
         except Exception as e:  # a missing kernel package is a result too
             row.update({"oom": False, "error": f"{type(e).__name__}: {e}"})
+            if e.__context__ is not None:  # the error this one replaced
+                row["error_cause"] = f"{type(e.__context__).__name__}: {e.__context__}"
         finally:
             del x
             torch.cuda.empty_cache()
