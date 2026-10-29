@@ -19,6 +19,7 @@
   "followup_mean_gap_s": {"value": 20.0, "source": "UNDEFINED: arrival rate of follow-ups per session; exponential gaps, mean 20 s, so a session rarely has two answers in flight"},
   "replay_duration_s": {"value": 60.0, "source": "UNDEFINED: how long each replay sends follow-ups"},
   "paste_at_s": {"value": 20.0, "source": "UNDEFINED: when the cold paste lands inside the replay"},
+  "followup_pinned_after_paste_s": {"value": 0.5, "source": "UNDEFINED: one follow-up from session 0 pinned this long after the paste lands, so each run has a follow-up that queues behind the paste's prefill; on seed 7 the nearest random follow-up arrives about 2 s before that prefill ends and run A's p99 reads 2 s, not the freeze the draft predicts"},
   "followups_carry_history": {"value": false, "source": "UNDEFINED: each follow-up is prefix + session tail + its own 50 tokens; earlier answers are not appended"},
   "runC_priorities": {"value": {"followup": 0, "paste": 1}, "source": "draft line 384"},
 

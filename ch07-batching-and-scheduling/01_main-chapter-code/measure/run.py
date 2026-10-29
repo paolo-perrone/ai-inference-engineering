@@ -78,7 +78,8 @@ RUN_FLAGS["D"] = RUN_FLAGS["B"] + ["--no-async-scheduling"]
 # The traffic.json keys each subcommand reads, so its result names only its own inputs.
 REPLAY_KEYS = ["seed", "sessions", "prefix_tokens", "tail_tokens", "followup_new_tokens",
                "cold_paste_tokens", "cold_paste_max_tokens", "followup_mean_gap_s",
-               "replay_duration_s", "paste_at_s", "followups_carry_history", "completion_tokens"]
+               "replay_duration_s", "paste_at_s", "followup_pinned_after_paste_s",
+               "followups_carry_history", "completion_tokens"]
 USES = {
     "launches": [], "cold32k": ["cold_paste_tokens"],
     "static": ["static_answer_lengths", "static_batch", "static_context",
