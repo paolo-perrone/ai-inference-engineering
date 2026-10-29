@@ -33,3 +33,6 @@ prof/
 
 # run logs and engine logs from measure.py, one set per run on your own card
 examples/mini-session/runs/
+
+# configs kv_size.py fetched by model id; the shipped Qwen2.5-7B-Instruct.json has no double underscore
+ch06-kv-cache/01_main-chapter-code/configs/*__*.json

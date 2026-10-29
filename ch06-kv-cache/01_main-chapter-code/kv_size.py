@@ -3,7 +3,7 @@
 
   python3 kv_size.py                              Qwen2.5-7B-Instruct, the book's model (shipped config)
   python3 kv_size.py configs/Qwen2.5-7B-Instruct.json
-  python3 kv_size.py meta-llama/Llama-3.1-8B      any Hugging Face model id: fetches its config.json
+  python3 kv_size.py Qwen/Qwen3-8B                 any public Hugging Face model id: fetches its config.json
   python3 kv_size.py --fp8 ...                    the same entry with a 1-byte cache (section 6.6)
 
 The cache entry for one token is: keys and values (2), times layers, times KV heads, times
@@ -13,6 +13,7 @@ head size, times bytes per number. The script reads `num_key_value_heads`, never
 import json
 import pathlib
 import sys
+import urllib.error
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -28,9 +29,13 @@ def load_config(ref):
     cached = HERE / "configs" / (ref.replace("/", "__") + ".json")
     if not cached.exists():
         url = f"https://huggingface.co/{ref}/resolve/main/config.json"
-        with urllib.request.urlopen(url, timeout=30) as r:
-            cached.parent.mkdir(exist_ok=True)
-            cached.write_bytes(r.read())
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                cached.parent.mkdir(exist_ok=True)
+                cached.write_bytes(r.read())
+        except urllib.error.HTTPError as e:
+            sys.exit(f"{ref}: {e.code} from Hugging Face. A gated model needs a login; download its "
+                     f"config.json by hand and pass the path instead.")
     return json.load(open(cached))
 
 

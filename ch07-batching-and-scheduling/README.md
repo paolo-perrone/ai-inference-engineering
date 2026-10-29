@@ -11,7 +11,7 @@ change is recorded in `../appendix/`.
 ```bash
 cd ch07-batching-and-scheduling/01_main-chapter-code
 python3 batcher.py         # the continuous batcher built from scratch, every demonstration
-python3 test_batcher.py    # the chapter's arithmetic as known answers, 12 checks
+python3 test_batcher.py    # the chapter's arithmetic as known answers, 11 checks
 ```
 
 Standard library only, Python 3.11 or later. It imports chapter 6's `kvcache.py` for the
@@ -22,7 +22,7 @@ pool and `measure/ch7lib.py` for the replay's arrival schedule, so clone the who
 | File | What runs | What it shows | Time |
 |---|---|---|---|
 | `batcher.py` | vLLM v0.30.0's scheduler step in 120 lines: the running list first, then admission from the waiting queue under the sequence cap and the step budget, a long-prefill threshold, admission as a memory decision on chapter 6's paged cache, preemption of the last request admitted. Step times are the chapters' arithmetic: bytes over the L4's 300 GB/s, or operations over its 121 TFLOPS, whichever is longer | `step` prints table 7.1's arithmetic column (50, 53, 60 ms at batch 1, 2, 4; the pool holding 5 of 8). `static` seals a batch of four and shows a fifth request start on step 181, then on step 21 once the batch rebuilds every step. `replay` runs A, B and C on the L4 harness's own arrival schedule and prints table 7.3's rows. `sweep` prints table 7.4 (59 to 121 ms, 17 to 50 tokens/s), the operating point under 100 ms, $11.7 against $4.73 per million output tokens, and the 4k ceiling at $0.37 | 10 s |
-| `test_batcher.py` | 12 known answers from the chapter's own arithmetic | Table 7.1, figure 7.3's steps, table 7.3's shape, table 7.4, the operating point, the price | 8 s |
+| `test_batcher.py` | 11 known answers from the chapter's own arithmetic | Table 7.1, figure 7.3's steps, table 7.3's shape, table 7.4, the operating point, the price | 8 s |
 | `measure/` | The chapter's 12 measurements on one NVIDIA L4 with vLLM 0.30.0, one subcommand each (`python run.py --list`) | Every `[FIXTURE]` number in the chapter: the cold paste, runs A to D, the two 128k admissions, the three sweeps, the summary | about 2 h for all |
 
 ## Two things the replay shows before the card does
