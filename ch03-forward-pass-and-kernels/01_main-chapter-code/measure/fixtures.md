@@ -37,7 +37,7 @@ is edited; the test prints a warning for a moved line and fails only on an unmap
 | 21 | 266 | `[FIXTURE: kernel names under --enforce-eager, measurement 8]` | `m08` | `enforce_eager_layer_sequence, enforce_eager_vllm_kernels_found` |  |
 | 22 | 272 | `[FIXTURE: kernels per layer in transformers eager, measurement 12]` | `m12` | `kernels_per_layer` |  |
 | 23 | 278 | `[FIXTURE: kernel names for the add and RMSNorm in transformers eager, measurement 12]` | `m12` | `add_and_norm_kernel_names` |  |
-| 24 | 332 | `[FIXTURE: peak memory for eager and flash_attention_2 at the mini-session length, measurement 14]` | `m14` | `peak_gb_eager_mini, peak_gb_fa2_mini` |  |
+| 24 | 332 | `[FIXTURE: peak memory for eager and flash_attention_2 at the mini-session length, measurement 14]` | `m14` | `peak_gb_eager_mini, peak_gb_sdpa_mini` | sdpa stands as the FlashAttention arm (Paolo, 2026-10-29); `sdpa_backend` names the kernel |
 | 25 | 343 | `[FIXTURE: driver, m14]` | `m14` | `driver` |  |
 | 26 | 344 | `[FIXTURE: torch and transformers versions, m14]` | `m14` | `torch_version, transformers_version` |  |
 | 27 | 346 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=eager,label=mini].prefill_ms` |  |
@@ -45,20 +45,20 @@ is edited; the test prints a warning for a moved line and fails only on an unmap
 | 29 | 347 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=eager,label=4096].prefill_ms` |  |
 | 30 | 347 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=eager,label=4096].peak_gb` |  |
 | 31 | 348 | `[FIXTURE: OOM or not, m14]` | `m14` | `rows[impl=eager,label=8192].oom` | true, or the row's prefill_ms and peak_gb when it ran |
-| 32 | 349 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=flash_attention_2,label=mini].prefill_ms` |  |
-| 33 | 349 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=flash_attention_2,label=mini].peak_gb` |  |
-| 34 | 350 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=flash_attention_2,label=4096].prefill_ms` |  |
-| 35 | 350 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=flash_attention_2,label=4096].peak_gb` |  |
-| 36 | 351 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=flash_attention_2,label=8192].prefill_ms` |  |
-| 37 | 351 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=flash_attention_2,label=8192].peak_gb` |  |
+| 32 | 349 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=sdpa,label=mini].prefill_ms` | sdpa row (2026-10-29) |
+| 33 | 349 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=sdpa,label=mini].peak_gb` | sdpa row (2026-10-29) |
+| 34 | 350 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=sdpa,label=4096].prefill_ms` | sdpa row (2026-10-29) |
+| 35 | 350 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=sdpa,label=4096].peak_gb` | sdpa row (2026-10-29) |
+| 36 | 351 | `[FIXTURE: ms, m14]` | `m14` | `rows[impl=sdpa,label=8192].prefill_ms` | sdpa row (2026-10-29) |
+| 37 | 351 | `[FIXTURE: GB, m14]` | `m14` | `rows[impl=sdpa,label=8192].peak_gb` | sdpa row (2026-10-29) |
 | 45 | 352 | `[FIXTURE: longest that ran, m14]` | `m14` | `longest_ran_eager` | from the eager out-of-memory search, `oom_search_eager` holds every probe |
 | 46 | 353 | `[FIXTURE: OOM length to 256 tokens, m14]` | `m14` | `oom_length_eager` | null when 32,768 tokens ran; the chapter's proximal win |
 | 38 | 354 | `[FIXTURE: free memory after loading the bf16 model, measurement 15]` | `m15` | `free_gb` |  |
-| 39 | 356 | `[FIXTURE: prefill time gap between eager and flash_attention_2 at the mini-session length, measurement 14]` | `m14` | `prefill_gap_ms_eager_minus_fa2_mini` |  |
+| 39 | 356 | `[FIXTURE: prefill time gap between eager and flash_attention_2 at the mini-session length, measurement 14]` | `m14` | `prefill_gap_ms_eager_minus_sdpa_mini` | sdpa row (2026-10-29) |
 | 40 | 376 | `[FIXTURE: the FLASH_ATTN backend line, measurement 10]` | `m10` | `flash_attn_backend_line` |  |
 | 41 | 376 | `[FIXTURE: attention kernel names in prefill and decode, measurement 11]` | `m11` | `attention_kernels_prefill, attention_kernels_decode` |  |
 | 42 | 392 | `[FIXTURE: decode step time under Qwen's defaults against greedy, as a ratio, measurement 17]` | `m17` | `ratio_qwen_defaults_over_greedy` | exercise 1 since review 5; m06 still times the graphs pair chapter 2 prints |
-| 43 | 391 | `[FIXTURE: decode step time and prefill time, transformers eager against torch.compile, measurement 13]` | `m13` | `hf_eager_decode_step_ms, hf_eager_prefill_ms, hf_compile_decode_step_ms, hf_compile_prefill_ms` |  |
+| 43 | 391 | `[FIXTURE: decode step time and prefill time, transformers eager against torch.compile, measurement 13]` | `m13` | `hf_eager_decode_step_ms, hf_eager_prefill_ms, hf_compile_decode_step_ms, hf_compile_prefill_ms` | both arms on sdpa attention; `hf_sdpa_backend` names the kernel (2026-10-29) |
 | 44 | 391 | `[FIXTURE: prefill time, vLLM default against custom ops, measurement 13]` | `m13` | `vllm_default_prefill_ms, vllm_custom_ops_all_prefill_ms` |  |
 
 ## Where the writing plan and the draft disagree

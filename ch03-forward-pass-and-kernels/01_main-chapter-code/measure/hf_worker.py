@@ -59,6 +59,69 @@ def hub_name(impl):
     return impl
 
 
+def sdpa_backend_record(model, n):
+    """Which kernel PyTorch's scaled_dot_product_attention runs for this model's bf16 causal
+    prefill on this card, so the chapter can name the backend from a record and not from memory.
+    The shapes are the ones transformers 5.17.0 hands SDPA (integrations/sdpa_attention.py):
+    is_causal=True with no mask for an unpadded prompt, and GQA kept as enable_gqa=True when the
+    mask is None and head_dim <= 256 (use_gqa_in_sdpa). Three answers are recorded: the
+    dispatcher's can_use_* checks for these exact tensors, the backends currently enabled, and
+    the CUDA kernel names the profiler sees in one such call."""
+    import torch
+    import torch.backends.cuda as bc
+    import torch.nn.functional as F
+    cfg = model.config
+    H, KV = int(cfg.num_attention_heads), int(cfg.num_key_value_heads)
+    d = int(cfg.hidden_size) // H
+    gqa = KV < H and d <= 256
+    q = torch.randn(1, H, n, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, KV, n, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, KV, n, d, device="cuda", dtype=torch.bfloat16)
+    kw = {"enable_gqa": True} if gqa else {}
+    rec = {"torch": torch.__version__,
+           "shape": {"batch": 1, "q_heads": H, "kv_heads": KV, "seq": n, "head_dim": d,
+                     "dtype": "bfloat16", "is_causal": True, "attn_mask": None, "enable_gqa": gqa},
+           "shape_source": "transformers 5.17.0 integrations/sdpa_attention.py: use_gqa_in_sdpa, "
+                           "is_causal = q_length > 1 and attention_mask is None"}
+    try:
+        params = bc.SDPAParams(q, k, v, None, 0.0, True, gqa)
+        rec["can_use_flash_attention"] = bool(bc.can_use_flash_attention(params, False))
+        rec["can_use_efficient_attention"] = bool(bc.can_use_efficient_attention(params, False))
+        try:
+            rec["can_use_cudnn_attention"] = bool(bc.can_use_cudnn_attention(params, False))
+        except Exception as e:
+            rec["can_use_cudnn_attention"] = f"{type(e).__name__}: {e}"
+    except Exception as e:
+        rec["dispatcher_query_error"] = f"{type(e).__name__}: {e}"
+    rec["enabled"] = {"flash": bc.flash_sdp_enabled(), "mem_efficient": bc.mem_efficient_sdp_enabled(),
+                      "math": bc.math_sdp_enabled()}
+    try:
+        rec["enabled"]["cudnn"] = bc.cudnn_sdp_enabled()
+    except Exception:
+        pass
+    try:
+        from torch.nn.attention import _cur_sdpa_kernel_backends
+        rec["allowed_backends_in_order"] = [str(b) for b in _cur_sdpa_kernel_backends()]
+    except Exception as e:
+        rec["allowed_backends_in_order"] = f"{type(e).__name__}: {e}"
+    try:
+        from torch.profiler import profile, ProfilerActivity
+        with torch.inference_mode():
+            F.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CUDA, ProfilerActivity.CPU]) as prof:
+                F.scaled_dot_product_attention(q, k, v, is_causal=True, **kw)
+                torch.cuda.synchronize()
+        names = [e.key for e in prof.key_averages()
+                 if getattr(e, "self_device_time_total", 0) > 0 and not e.key.startswith("aten::")]
+        rec["cuda_kernels"] = sorted({x[:160] for x in names})
+    except Exception as e:
+        rec["profile_error"] = f"{type(e).__name__}: {e}"
+    del q, k, v
+    torch.cuda.empty_cache()
+    return rec
+
+
 def attn_record(model, requested):
     return {"requested": requested, "asked_for": hub_name(requested),
             "config_attn_implementation": getattr(model.config, "_attn_implementation", None),
@@ -117,6 +180,7 @@ def mode_ablation(a):
     model = load_model(a.impl)
     torch.cuda.synchronize()
     after_load = torch.cuda.memory_allocated()
+    sdpa_backend = sdpa_backend_record(model, len(ids_for(tok, "mini"))) if a.impl == "sdpa" else None
     rows = []
     for length in a.lengths.split(","):
         ids = ids_for(tok, length)
@@ -154,7 +218,8 @@ def mode_ablation(a):
     out = {"impl": attn_record(model, a.impl), "weights_allocated_gb": after_load / 1e9,
            "settings": {"logits_to_keep": 1, "use_cache": False, "runs": a.runs,
                         "warmup": common.WARMUP, "timer": "torch.cuda.Event"},
-           "rows": rows, "first_oom_length": min(ooms) if ooms else None}
+           "rows": rows, "first_oom_length": min(ooms) if ooms else None,
+           "sdpa_backend": sdpa_backend}
     if a.search:
         ran = [r["prompt_len"] for r in rows if r.get("oom") is False and not r.get("error")]
         out["oom_search"] = oom_search(model, tok, max(ran) if ran else 0,
@@ -224,6 +289,7 @@ def mode_fusion(a):
     model = load_model(a.impl)
     ids = ids_for(tok, "mini")
     n = len(ids)
+    sdpa_backend = sdpa_backend_record(model, n) if a.impl == "sdpa" else None
     x = torch.tensor([ids], device="cuda")
     steps = a.decode_steps
     cache = _static_cache(model, n + steps + 8)
@@ -251,7 +317,7 @@ def mode_fusion(a):
         return statistics.median(per[2:] if len(per) > 4 else per)
 
     result = {"impl": attn_record(model, a.impl), "compile": bool(a.compile), "prompt_len": n,
-              "decode_steps_per_run": steps, "cache": "StaticCache"}
+              "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend}
     try:
         with torch.inference_mode():
             t0 = time.perf_counter()
