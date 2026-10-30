@@ -35,6 +35,7 @@ import vllm_session  # noqa: E402
 SWEEP = ["mini", 4096, 8192]          # the draft's 1,457 (the real prompt), 4,096, 8,192
 ABLATION_LENGTHS = "mini,4096,8192"
 ABLATION_IMPLS = ["eager", "sdpa", "flash_attention_2"]
+HF_ATTN_IMPL = "sdpa"   # the transformers arm the chapter presents as FlashAttention (2026-10-29)
 OOM_SEARCH_STEP = 256                 # the chapter's proximal win is a length, to 256 tokens
 BENCH_INPUT_LEN = 1457                # the draft's command; vllm bench latency uses random IDs
 BENCH_OUTPUT_LEN = 8
@@ -519,9 +520,13 @@ def m12(ctx):
 
 def m13(ctx):
     out = {}
+    # The transformers arms run on "sdpa", PyTorch's own attention dispatcher, which picks its
+    # FlashAttention kernel for this prefill; sdpa_backend records which (Paolo, 2026-10-29).
+    # The hub flash-attn2 kernel is not run: transformers 5.17.0 refused the kernels 0.18.0
+    # it had, and the chapter presents sdpa as the FlashAttention arm.
     for comp in (0, 1):
-        r = hf(ctx, "fusion", "--impl", "flash_attention_2", "--compile", comp,
-               name=f"fusion-fa2-compile{comp}")
+        r = hf(ctx, "fusion", "--impl", HF_ATTN_IMPL, "--compile", comp,
+               name=f"fusion-{HF_ATTN_IMPL}-compile{comp}")
         if ctx.dry:
             continue
         tag = "hf_compile" if comp else "hf_eager"
@@ -531,6 +536,9 @@ def m13(ctx):
         out[f"{tag}_torch"] = (r.get("worker_env") or {}).get("torch")
         if r.get("error"):
             out[f"{tag}_error"] = r["error"]
+        if r.get("sdpa_backend") and "hf_sdpa_backend" not in out:
+            out["hf_sdpa_backend"] = r["sdpa_backend"]
+    out["hf_attn_impl"] = HF_ATTN_IMPL
     for config in ("default", "custom_ops_all", "O0"):
         try:
             s = serve(ctx, config)
@@ -547,8 +555,9 @@ def m13(ctx):
     if ctx.dry:
         return None
     out["note"] = ("draft exercise 2: transformers eager vs torch.compile (mode='default', no "
-                   "CUDA graphs), flash_attention_2 in both; vLLM default vs "
-                   "-cc.custom_ops=[\"all\"]. The plan's vLLM -O0 arm is measured too.")
+                   "CUDA graphs), sdpa attention in both (hf_sdpa_backend names the kernel); "
+                   "vLLM default vs -cc.custom_ops=[\"all\"]. The plan's vLLM -O0 arm is "
+                   "measured too.")
     return out
 
 
@@ -575,6 +584,7 @@ def m14(ctx):
                 return row.get(key)
         return None
     e, f = at("eager", "mini", "prefill_ms"), at("flash_attention_2", "mini", "prefill_ms")
+    sd = at("sdpa", "mini", "prefill_ms")
     log = common.run_log()
     wenv = next((r.get("worker_env") for r in per.values() if r.get("worker_env")), None) or {}
     return {"driver": log["driver"],
@@ -590,6 +600,11 @@ def m14(ctx):
             "peak_gb_fa2_mini": at("flash_attention_2", "mini", "peak_gb"),
             "prefill_gap_ms_eager_minus_fa2_mini": (e - f) if e is not None and f is not None else None,
             "prefill_ratio_eager_over_fa2_mini": (e / f) if e and f else None,
+            # sdpa is the arm the chapter presents as FlashAttention (Paolo, 2026-10-29)
+            "peak_gb_sdpa_mini": at("sdpa", "mini", "peak_gb"),
+            "prefill_gap_ms_eager_minus_sdpa_mini": (e - sd) if e is not None and sd is not None else None,
+            "prefill_ratio_eager_over_sdpa_mini": (e / sd) if e and sd else None,
+            "sdpa_backend": (per.get("sdpa") or {}).get("sdpa_backend"),
             "attn_implementation": {impl: r.get("impl") for impl, r in per.items()},
             "errors": {impl: r.get("error") for impl, r in per.items() if r.get("error")},
             "settings": next((r.get("settings") for r in per.values() if r.get("settings")), None)}
@@ -650,13 +665,13 @@ MEASUREMENTS = [
       "generation_config_json"]),
     ("m13", m13, "Fusion on and off", 16, "transformers + vllm",
      ["hf_eager_prefill_ms", "hf_eager_decode_step_ms", "hf_compile_prefill_ms",
-      "hf_compile_decode_step_ms", "vllm_default_prefill_ms", "vllm_custom_ops_all_prefill_ms",
-      "vllm_O0_prefill_ms"]),
+      "hf_compile_decode_step_ms", "hf_sdpa_backend", "vllm_default_prefill_ms",
+      "vllm_custom_ops_all_prefill_ms", "vllm_O0_prefill_ms"]),
     ("m15", m15, "Free memory beside the weights", 2, "transformers", ["free_gb", "total_gb"]),
     ("m14", m14, "The attention ablation", 10, "transformers (+ kernels for flash_attention_2)",
      ["driver", "torch_version", "transformers_version", "rows", "peak_gb_eager_mini",
-      "peak_gb_fa2_mini", "prefill_gap_ms_eager_minus_fa2_mini", "first_oom_length",
-      "oom_length_eager", "longest_ran_eager"]),
+      "peak_gb_sdpa_mini", "prefill_gap_ms_eager_minus_sdpa_mini", "sdpa_backend",
+      "first_oom_length", "oom_length_eager", "longest_ran_eager"]),
     ("m12", m12, "Transformers eager kernels per layer", 3, "transformers",
      ["kernels_per_layer", "add_and_norm_kernel_names"]),
     ("m07", m07, "Kernels of one decode step, default config", 8, "vllm + Nsight Systems",
