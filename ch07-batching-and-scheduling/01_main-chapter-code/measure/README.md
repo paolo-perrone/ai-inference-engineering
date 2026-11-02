@@ -134,6 +134,12 @@ copied into every result. Change the value there, not in code.
   or push the prefix out, and then the follow-ups measure a 120k recompute instead of the
   freeze. `max_waiting`, `preemptions` and `prefix_cache_hit_rate` show which; fallback:
   three sessions, or shorter tails.
+- **The pool moves between starts.** vLLM sizes the pool from an activation peak it profiles at
+  each start, and on 2026-10-30 the same flags gave 3.73 to 4.71 GiB. runA to runD pass
+  `--kv-cache-memory-bytes` (traffic.json `replay_kv_cache_memory_bytes`, 8,718 blocks, 3.72
+  GiB, under the smallest pool seen) so they differ only in scheduling, and each result's
+  `kv_pool` field quotes the start's own pool line. A start whose log lacks the pinned line is
+  failed before anything is measured.
 - **Runtime limits.** About 3.2 hours in all; a disconnect costs only the running subcommand,
   because results go to Drive after each.
 - **The CUDA stack.** vLLM 0.30.0 pins torch 2.13.0 and flashinfer 0.6.18.post1. If Colab's
