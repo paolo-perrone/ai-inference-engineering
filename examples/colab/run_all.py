@@ -4,11 +4,13 @@ Each step is one measurement subcommand. Its output folder is copied to the resu
 directory (a mounted Google Drive folder on Colab) the moment the step ends, and a step
 whose `.done` marker is already there is skipped, so a disconnected runtime picks up
 where it stopped. A failed step is recorded with its exit code and log, never retried
-silently, and the run moves on.
+silently, and the run moves on. --rerun names done steps to run again: each one's old folder
+is moved aside to <id>-<UTC date>, never deleted, and the step runs as if it were new.
 
     python examples/colab/run_all.py --out /content/drive/MyDrive/aie-results [--only ch03] [--dry-run]
+    python examples/colab/run_all.py --out ... --rerun ch07:runA,ch07:runB
 """
-import argparse, json, os, shutil, subprocess, sys, time
+import argparse, datetime, json, os, shutil, subprocess, sys, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CHAPTERS = [  # (chapter, folder holding measure/run.py), cheapest first
@@ -47,21 +49,58 @@ def hf_python():
     return r.stdout.strip().splitlines()[-1]
 
 
+def parse_rerun(text):
+    """'ch07:runA,ch03:m13' -> {('ch07', 'runA'), ('ch03', 'm13')}."""
+    out = set()
+    for item in filter(None, (s.strip() for s in (text or "").split(","))):
+        ch, sep, sid = item.partition(":")
+        if not sep or not ch or not sid:
+            raise SystemExit(f"--rerun takes chapter:id pairs such as ch07:runA, not {item!r}")
+        out.add((ch, sid))
+    return out
+
+
+def aside_name(dest):
+    """<dest>-<UTC date>, with -2, -3 ... when that name is already taken."""
+    base = f"{dest}-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}"
+    name, n = base, 1
+    while os.path.exists(name):
+        n += 1
+        name = f"{base}-{n}"
+    return name
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--rerun", help="chapter:id pairs to run again even if done, e.g. ch07:runA,ch07:runB")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    rerun = parse_rerun(a.rerun)
+    plan = list(steps())
+    unknown = sorted(rerun - {(ch, sid) for ch, sid, *_ in plan})
+    if unknown:
+        raise SystemExit("--rerun names steps that do not exist: "
+                         + ", ".join(f"{c}:{s}" for c, s in unknown))
     os.makedirs(a.out, exist_ok=True)
     summary = []
-    for ch, sid, cmd, cwd, keep in steps():
+    for ch, sid, cmd, cwd, keep in plan:
         if a.only and ch != a.only:
             continue
         dest = os.path.join(a.out, ch, sid)
         if cmd is None:
             print(f"SKIP {ch}: no measure/run.py yet")
             summary.append((ch, sid, "no code"))
+            continue
+        if (ch, sid) in rerun and os.path.exists(dest):
+            old = aside_name(dest)
+            print(f"RERUN {ch} {sid}: {'would move' if a.dry_run else 'moving'} {dest} -> {old}")
+            if not a.dry_run:
+                os.rename(dest, old)
+        if (ch, sid) in rerun and a.dry_run:
+            print(f"RUN {ch} {sid}: {' '.join(cmd)}", flush=True)
+            summary.append((ch, sid, "dry run (rerun)"))
             continue
         if os.path.exists(os.path.join(dest, ".done")):
             print(f"DONE already {ch} {sid}")
