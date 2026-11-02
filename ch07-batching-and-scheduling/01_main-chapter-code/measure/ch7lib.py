@@ -34,6 +34,9 @@ RE_CAPACITY = re.compile(
     r"Maximum concurrency for ([\d,]+) tokens per request: ([\d.]+)x")
 # vllm/v1/worker/gpu_worker.py:640, format_gib() rounds to 2 places
 RE_KV_MEM = re.compile(r"Available KV cache memory: ([\d.]+) GiB")
+# vllm/v1/worker/gpu_worker.py:559, the line a --kv-cache-memory-bytes start prints instead
+RE_KV_RESERVED = re.compile(r"reserved ([\d.]+) GiB memory for KV Cache as specified by "
+                            r"kv_cache_memory_bytes config and skipped memory profiling")
 # vllm/platforms/cuda.py:538
 RE_BACKEND = re.compile(r"Using (\w+) attention backend out of potential backends: \[(.*?)\]")
 # vllm/config/scheduler.py:288, INFO
@@ -160,7 +163,7 @@ def histogram_delta(before, after):
 def parse_startup_log(text):
     """Every number chapter 7 reads from a `vllm serve` log, None where the line is absent."""
     r = {"kv_cache_tokens": None, "max_concurrency_for_tokens": None, "max_concurrency_x": None,
-         "available_kv_cache_gib": None, "attention_backend": None,
+         "available_kv_cache_gib": None, "reserved_kv_cache_gib": None, "attention_backend": None,
          "attention_candidates": None, "chunked_prefill_max_num_batched_tokens": None,
          "default_max_num_batched_tokens": None, "default_max_num_seqs": None,
          "usage_context": None, "kv_refusal": None, "out_of_memory": False,
@@ -174,6 +177,9 @@ def parse_startup_log(text):
     m = RE_KV_MEM.search(text)
     if m:
         r["available_kv_cache_gib"] = float(m.group(1))
+    m = RE_KV_RESERVED.search(text)
+    if m:
+        r["reserved_kv_cache_gib"] = float(m.group(1))
     m = RE_BACKEND.search(text)
     if m:
         r["attention_backend"] = m.group(1)

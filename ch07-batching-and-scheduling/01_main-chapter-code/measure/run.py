@@ -47,6 +47,8 @@ ORDER = ["launches", "cold32k", "static", "runA", "runB", "runC", "runD", "admit
 # a flag that is not here, so a flag typed from memory fails on the laptop, not the card.
 FLAGS_FROM_SOURCE = {
     "--kv-cache-dtype": "vllm/config/cache.py:111 cache_dtype",
+    "--kv-cache-memory-bytes": "vllm/engine/arg_utils.py:1273, CacheConfig.kv_cache_memory_bytes "
+                               "(config/cache.py:228), bytes; gpu_worker.py:542 skips profiling",
     "--max-model-len": "vllm/engine/arg_utils.py, ModelConfig.max_model_len",
     "--hf-overrides": "vllm/engine/arg_utils.py:940",
     "--max-num-seqs": "vllm/engine/arg_utils.py:1595",
@@ -74,12 +76,16 @@ RUN_FLAGS["B"] = RUN_FLAGS["A"] + ["--max-num-batched-tokens", "8192",
                                    "--long-prefill-token-threshold", "2048"]
 RUN_FLAGS["C"] = RUN_FLAGS["A"] + ["--scheduling-policy", "priority"]
 RUN_FLAGS["D"] = RUN_FLAGS["B"] + ["--no-async-scheduling"]
+# The replays pin the pool so A to D differ only in scheduling. launches and cold32k keep
+# RUN_FLAGS: launches reports the pool vLLM sizes on its own.
+POOL_BYTES = int(val("replay_kv_cache_memory_bytes"))
+REPLAY_FLAGS = {k: v + ["--kv-cache-memory-bytes", str(POOL_BYTES)] for k, v in RUN_FLAGS.items()}
 
 # The traffic.json keys each subcommand reads, so its result names only its own inputs.
 REPLAY_KEYS = ["seed", "sessions", "prefix_tokens", "tail_tokens", "followup_new_tokens",
                "cold_paste_tokens", "cold_paste_max_tokens", "followup_mean_gap_s",
                "replay_duration_s", "paste_at_s", "followup_pinned_after_paste_s",
-               "followups_carry_history", "completion_tokens"]
+               "followups_carry_history", "completion_tokens", "replay_kv_cache_memory_bytes"]
 USES = {
     "launches": [], "cold32k": ["cold_paste_tokens"],
     "static": ["static_answer_lengths", "static_batch", "static_context",
@@ -512,7 +518,9 @@ def cmd_replay(label, dry, runs):
     sched, P, T, F = replay_plan()
     prio = val("runC_priorities") if label == "C" else None
     if dry:
-        print(f"[{name}] " + shlex.join(Engine(name, RUN_FLAGS[label]).command()))
+        print(f"[{name}] " + shlex.join(Engine(name, REPLAY_FLAGS[label]).command()))
+        print(f"[{name}] KV-cache pool pinned at {POOL_BYTES:,} bytes ({POOL_BYTES / 2**30:.4f} GiB); "
+              "the start's own pool line goes into fields.kv_pool")
         print(f"[{name}] warm: {val('sessions')} sessions x (prefix {P:,} + tail {T:,}) tokens, max_tokens 1")
         print(f"[{name}] each follow-up: prefix + its session's tail + {F} new tokens, "
               f"{val('completion_tokens')}-token answer; cold paste: "
@@ -528,9 +536,16 @@ def cmd_replay(label, dry, runs):
     res["fields"]["arrival_schedule"] = [list(e) for e in sched]
     try:
         if label == "A":
-            res["fields"]["resolved_scheduler"] = probe_config(RUN_FLAGS["A"])
-        with Engine(name, RUN_FLAGS[label]) as eng:
+            res["fields"]["resolved_scheduler"] = probe_config(REPLAY_FLAGS["A"])
+        with Engine(name, REPLAY_FLAGS[label]) as eng:
             attach(res, eng)
+            res["fields"]["kv_pool"] = kv_pool(eng.log_text())
+            if not res["fields"]["kv_pool"]["pinned"]:
+                res["failures"].append({"reason": "the start's log has no pinned-pool line for "
+                                        f"{POOL_BYTES} bytes, so its pool is not the one "
+                                        "traffic.json pins; nothing was measured"})
+                res["status"] = "failed"
+                return write_result(res)
             if label == "A":
                 info = lib.parse_startup_log(eng.log_text())
                 res["fields"]["resolved_scheduler"]["log_chunked_prefill_max_num_batched_tokens"] = \
@@ -556,6 +571,17 @@ def cmd_replay(label, dry, runs):
         res["failures"].append(e.info)
         res["status"] = "failed"
     return write_result(res)
+
+
+def kv_pool(log):
+    """The pool this start got, from its own log: vLLM prints 'reserved X GiB' for a pinned pool
+    (gpu_worker.py:559) and 'Available KV cache memory' only for a profiled one (:640)."""
+    info = lib.parse_startup_log(log)
+    want = round(POOL_BYTES / 2**30, 2)        # format_gib's rounding
+    return {"requested_bytes": POOL_BYTES, "reserved_kv_cache_gib": info["reserved_kv_cache_gib"],
+            "available_kv_cache_gib": info["available_kv_cache_gib"],
+            "kv_cache_tokens": info["kv_cache_tokens"], "capacity_line": info["capacity_line"],
+            "pinned": info["reserved_kv_cache_gib"] == want and info["available_kv_cache_gib"] is None}
 
 
 def replay_once(eng, tok, sched, prefix, tails, r, prio):
@@ -884,7 +910,7 @@ def cmd_summary(dry):
 def validate():
     """Config checks that need no GPU: lengths fit, flags exist in vLLM 0.30.0, points sorted."""
     problems = check_lengths()
-    for flags in [*RUN_FLAGS.values(), BASE + LEN4K, BASE + LEN32K, ["--max-num-seqs", "1"]]:
+    for flags in [*RUN_FLAGS.values(), *REPLAY_FLAGS.values(), BASE + LEN4K, BASE + LEN32K, ["--max-num-seqs", "1"]]:
         for fl in flags:
             if fl.startswith("--") and fl not in FLAGS_FROM_SOURCE:
                 problems.append(f"flag {fl} is not in FLAGS_FROM_SOURCE")
