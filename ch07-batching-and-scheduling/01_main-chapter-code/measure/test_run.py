@@ -37,10 +37,10 @@ DEBUG 10-27 12:00:01 [arg_utils.py:2989] Defaulting max_num_seqs to 256 for OPEN
 # gpu_worker.py:545-559: a start with --kv-cache-memory-bytes prints this instead of the
 # "Available KV cache memory" line
 PINNED = ("(EngineCore pid=4242) INFO 10-27 12:01:02 [gpu_worker.py:559] Initial free memory 21.8 GiB, "
-          "reserved 3.72 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and "
+          "reserved 4.44 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and "
           "skipped memory profiling. This does not respect the gpu_memory_utilization config.\n"
           "(EngineCore pid=4242) INFO 10-27 12:01:02 [kv_cache_utils.py:2395] GPU KV cache size: "
-          "139,488 tokens, Maximum concurrency for 131,072 tokens per request: 1.06x\n")
+          "166,400 tokens, Maximum concurrency for 131,072 tokens per request: 1.27x\n")
 REFUSAL = ("(EngineCore pid=7) ERROR 10-27 12:01:02 [core.py:1] ValueError: To serve at least one "
            "request with the model's max seq len (131072), (7.0 GiB KV cache is needed, which is "
            "larger than the available KV cache memory (5.25 GiB). Based on the available memory, "
@@ -135,12 +135,12 @@ class Parsers(unittest.TestCase):
 
     def test_pinned_pool_line(self):
         r = lib.parse_startup_log(PINNED)
-        self.assertEqual(r["reserved_kv_cache_gib"], 3.72)
+        self.assertEqual(r["reserved_kv_cache_gib"], 4.44)
         self.assertIsNone(r["available_kv_cache_gib"])
         self.assertIsNone(lib.parse_startup_log(LOG)["reserved_kv_cache_gib"])
         pool = run.kv_pool(PINNED)
         self.assertTrue(pool["pinned"])
-        self.assertEqual(pool["kv_cache_tokens"], 139488)
+        self.assertEqual(pool["kv_cache_tokens"], 166400)
         self.assertFalse(run.kv_pool(LOG)["pinned"])      # a profiled start is refused
 
     def test_refused_launch_is_a_result(self):
@@ -224,7 +224,8 @@ class Traffic(unittest.TestCase):
     def test_replays_pin_the_pool_and_launches_do_not(self):
         b = run.POOL_BYTES
         self.assertEqual(b % 458752, 0)                    # whole fp8 blocks of 16 tokens
-        self.assertLess(b, 3.725 * 2**30)                  # under any pool that prints 3.73 GiB
+        self.assertGreaterEqual(b // 458752, 7500 + 3 * 527 + 1036)  # prefix, 3 sessions and the paste, no eviction
+        self.assertLess(14.55 + 0.53 + 1.78 + b / 2**30, 22.49)       # beside the highest activation peak seen, on the L4
         for label in "ABCD":
             f = run.REPLAY_FLAGS[label]
             self.assertEqual(f[f.index("--kv-cache-memory-bytes") + 1], str(b))
@@ -423,7 +424,7 @@ class EndToEnd(unittest.TestCase):
             self.assertTrue(r["provisional_inputs"])
             self.assertIn("--kv-cache-memory-bytes", r["server_commands"][0])
             self.assertTrue(f["kv_pool"]["pinned"], (name, f["kv_pool"]))
-            self.assertEqual(f["kv_pool"]["reserved_kv_cache_gib"], 3.72)
+            self.assertEqual(f["kv_pool"]["reserved_kv_cache_gib"], 4.44)
         self.assertIn("--scheduling-policy", self.load("runC")["server_commands"][0])
         self.assertIn("resolved_scheduler", self.load("runA")["fields"])
 
