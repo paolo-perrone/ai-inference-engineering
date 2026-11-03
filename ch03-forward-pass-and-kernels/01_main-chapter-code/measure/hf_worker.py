@@ -227,6 +227,9 @@ def mode_ablation(a):
     return out
 
 
+LAST_OOM = {}   # fits() keeps the out-of-memory message of its last failed probe here
+
+
 def fits(model, tok, length):
     """One prefill at exactly `length` tokens: True if it ran, False if it ran out of memory."""
     import gc
@@ -237,7 +240,8 @@ def fits(model, tok, length):
             model(x, use_cache=False, logits_to_keep=1)
         torch.cuda.synchronize()
         return True
-    except torch.cuda.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError as e:
+        LAST_OOM.update(prompt_len=length, error=str(e).splitlines()[0])
         return False
     finally:
         del x
@@ -281,15 +285,24 @@ def mode_fits(a):
     """One prefill at exactly --length tokens in a fresh process, so no earlier out-of-memory
     error has left the allocator fragmented (the in-process search put eager's limit at 4,864
     tokens while its own rows put 4,864 near 6.9 of about 8.1 GB free; review 9, 2026-11-02)."""
+    import gc
     import torch
     tok = load_tokenizer()
     model = load_model(a.impl)
     torch.cuda.synchronize()
+    # Loading leaves freed blocks in PyTorch's cache, held but unusable for one large request;
+    # the ablation empties the cache before each length, so the probe does too.
+    gc.collect()
+    torch.cuda.empty_cache()
     after_load = torch.cuda.memory_allocated()
+    free, total = torch.cuda.mem_get_info()
     torch.cuda.reset_peak_memory_stats()
     ran = fits(model, tok, a.length)
     out = {"impl": attn_record(model, a.impl), "prompt_len": a.length, "ran": ran,
-           "weights_allocated_gb": after_load / 1e9}
+           "weights_allocated_gb": after_load / 1e9, "free_gb_after_load": free / 1e9,
+           "total_gb": total / 1e9}
+    if not ran:
+        out["oom_error"] = LAST_OOM.get("error")
     if ran:
         peak = torch.cuda.max_memory_allocated()
         out.update(peak_gb=peak / 1e9, peak_above_weights_gb=(peak - after_load) / 1e9)
