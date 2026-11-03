@@ -375,7 +375,7 @@ class HFTests(unittest.TestCase):
         fusion = [l for l in p.stdout.splitlines() if "hf_worker.py fusion" in l]
         self.assertEqual(len(fusion), 2, p.stdout)
         for l in fusion:
-            self.assertIn("--sdpa-backend efficient", l)
+            self.assertIn("--sdpa-backend cudnn", l)
 
     def test_oom_search_brackets_the_length_to_256(self):
         real = hf_worker.fits

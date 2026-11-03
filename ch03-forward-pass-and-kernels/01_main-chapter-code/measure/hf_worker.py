@@ -286,10 +286,10 @@ def sdpa_pin(name):
     torch.compile changes which attention kernel sdpa runs, not just how the layers around it
     are fused: compiled, transformers 5.17.0 passes an explicit attention mask, FlashAttention
     refuses a mask ("Flash Attention does not support non-null attn_mask"), and PyTorch drops
-    to its memory-efficient kernel without a warning. Eager decode already runs that kernel
-    (the StaticCache mask), eager prefill runs FlashAttention. Pinning both arms to
-    "efficient" keeps attention the same, so eager against compile measures fusion alone.
-    Measured on an L4, 2026-11-02."""
+    to its memory-efficient kernel without a warning. Eager prefill passes no mask and keeps the
+    4 shared key and value heads (enable_gqa), which the memory-efficient kernel refuses ("No
+    available kernel"). cuDNN's attention takes both, so "cudnn" pins the same kernel in both
+    arms. Measured on an L4, 2026-11-02."""
     if not name:
         return None
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -341,6 +341,16 @@ def _static_cache(model, max_len):
 
 def mode_fusion(a):
     """Prefill and decode-step time, eager PyTorch against torch.compile, same attention."""
+    import os
+    import tempfile
+    inductor_cache = None
+    if a.compile:
+        # torch.compile's on-disk caches key on the traced graph, where sdpa is one call whatever
+        # backend sdpa_pin allows, so a graph compiled under another pin is reused without a
+        # word (an earlier "efficient" graph ran under a "cudnn" pin, L4, 2026-11-02). A fresh
+        # cache directory per run compiles from scratch. Set before torch is imported.
+        inductor_cache = tempfile.mkdtemp(prefix="ch3-inductor-")
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
     import torch
     tok = load_tokenizer()
     model = load_model(a.impl)
@@ -382,7 +392,7 @@ def mode_fusion(a):
 
     result = {"impl": attn_record(model, a.impl), "compile": bool(a.compile), "prompt_len": n,
               "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend,
-              "sdpa_backend_pin": a.sdpa_backend}
+              "sdpa_backend_pin": a.sdpa_backend, "inductor_cache_dir": inductor_cache}
     try:
         with torch.inference_mode():
             t0 = time.perf_counter()

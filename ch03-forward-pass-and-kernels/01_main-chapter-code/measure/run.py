@@ -36,10 +36,10 @@ SWEEP = ["mini", 4096, 8192]          # the draft's 1,457 (the real prompt), 4,0
 ABLATION_LENGTHS = "mini,4096,8192"
 ABLATION_IMPLS = ["eager", "sdpa", "flash_attention_2"]
 HF_ATTN_IMPL = "sdpa"   # the transformers arm the chapter presents as FlashAttention (2026-10-29)
-# Exercise 2 pins sdpa to its memory-efficient kernel in both arms: compiled, transformers passes
-# a mask and FlashAttention cannot run, so unpinned the compile arm also changes attention
-# (hf_worker.sdpa_pin; measured on an L4, 2026-11-02).
-HF_FUSION_SDPA_BACKEND = "efficient"
+# Exercise 2 pins sdpa to cuDNN's attention in both arms: compiled, transformers passes a mask and
+# FlashAttention cannot run, so unpinned the compile arm also changes attention; the
+# memory-efficient kernel refuses eager prefill (hf_worker.sdpa_pin; measured on an L4, 2026-11-02).
+HF_FUSION_SDPA_BACKEND = "cudnn"
 OOM_SEARCH_STEP = 256                 # the chapter's proximal win is a length, to 256 tokens
 BENCH_INPUT_LEN = 1457                # the draft's command; vllm bench latency uses random IDs
 BENCH_OUTPUT_LEN = 8
@@ -563,7 +563,8 @@ def m13(ctx):
     if ctx.dry:
         return None
     out["note"] = ("draft exercise 2: transformers eager vs torch.compile (mode='default', no "
-                   "CUDA graphs), sdpa pinned to its memory-efficient kernel in both arms "
+                   "CUDA graphs), sdpa pinned to cuDNN attention in both arms, a fresh "
+                   "inductor cache per compile run "
                    "(hf_*_prefill_kernels and hf_*_decode_kernels name what ran); "
                    "vLLM default vs -cc.custom_ops=[\"all\"]. The plan's vLLM -O0 arm is "
                    "measured too.")
