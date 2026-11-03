@@ -245,17 +245,21 @@ def fits(model, tok, length):
         torch.cuda.empty_cache()
 
 
-def oom_search(model, tok, ran, failed, step):
+def oom_search(model, tok, ran, failed, step, probe=None):
     """The out-of-memory prompt length, to the nearest `step` tokens: the shortest length
     that fails, with the longest that runs `step` below it. With no failure yet, the bound
-    doubles up to the model's 32,768-token context; then it bisects on multiples of `step`."""
+    doubles up to the model's 32,768-token context; then it bisects on multiples of `step`.
+    `probe(length)` answers True when that length ran; by default one prefill in this process."""
+    if probe is None:
+        def probe(n):
+            return fits(model, tok, n)
     limit = common.MAX_CONTEXT
     probes = []
     lo = (ran // step) * step
     hi = failed
     while hi is None:
         nxt = min(max(lo, step) * 2, limit)
-        ok = fits(model, tok, nxt)
+        ok = probe(nxt)
         probes.append({"prompt_len": nxt, "ran": ok})
         if ok:
             lo = nxt
@@ -267,12 +271,29 @@ def oom_search(model, tok, ran, failed, step):
     hi = -(-hi // step) * step
     while hi - lo > step:
         mid = ((lo + hi) // 2 // step) * step
-        ok = fits(model, tok, mid)
+        ok = probe(mid)
         probes.append({"prompt_len": mid, "ran": ok})
         lo, hi = (mid, hi) if ok else (lo, mid)
-    return {"step": step, "probes": probes, "longest_ran": lo, "oom_length": hi,
-            "note": "one prefill per probe; an earlier out-of-memory error can leave the "
-                    "allocator fragmented, so the length is a lower bound on what fits"}
+    return {"step": step, "probes": probes, "longest_ran": lo, "oom_length": hi}
+
+
+def mode_fits(a):
+    """One prefill at exactly --length tokens in a fresh process, so no earlier out-of-memory
+    error has left the allocator fragmented (the in-process search put eager's limit at 4,864
+    tokens while its own rows put 4,864 near 6.9 of about 8.1 GB free; review 9, 2026-11-02)."""
+    import torch
+    tok = load_tokenizer()
+    model = load_model(a.impl)
+    torch.cuda.synchronize()
+    after_load = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    ran = fits(model, tok, a.length)
+    out = {"impl": attn_record(model, a.impl), "prompt_len": a.length, "ran": ran,
+           "weights_allocated_gb": after_load / 1e9}
+    if ran:
+        peak = torch.cuda.max_memory_allocated()
+        out.update(peak_gb=peak / 1e9, peak_above_weights_gb=(peak - after_load) / 1e9)
+    return out
 
 
 # ------------------------------------------------------------------ measurement 13
@@ -543,7 +564,8 @@ def worker_env():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["tokens", "memfree", "ablation", "fusion", "kernels"])
+    ap.add_argument("mode", choices=["tokens", "memfree", "ablation", "fusion", "kernels", "fits"])
+    ap.add_argument("--length", type=int, default=None, help="fits: the prompt length to try")
     ap.add_argument("--impl", default=None)
     ap.add_argument("--lengths", default="mini,4096,8192")
     ap.add_argument("--runs", type=int, default=common.RUNS)
@@ -556,7 +578,7 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     fn = {"tokens": mode_tokens, "memfree": mode_memfree, "ablation": mode_ablation,
-          "fusion": mode_fusion, "kernels": mode_kernels}[a.mode]
+          "fusion": mode_fusion, "kernels": mode_kernels, "fits": mode_fits}[a.mode]
     try:
         res = {"ok": True, **fn(a)}
     except Exception as e:

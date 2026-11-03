@@ -28,6 +28,7 @@ import traceback
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import common  # noqa: E402
+import hf_worker  # noqa: E402  stdlib-only at import; its oom_search drives the fresh-process probes
 import logparse  # noqa: E402
 import nsys_tools  # noqa: E402
 import vllm_session  # noqa: E402
@@ -574,13 +575,27 @@ def m13(ctx):
 def m14(ctx):
     per = {}
     for impl in ABLATION_IMPLS:
-        search = ["--search", OOM_SEARCH_STEP] if impl == "eager" else []
-        r = hf(ctx, "ablation", "--impl", impl, "--lengths", ABLATION_LENGTHS, *search,
+        r = hf(ctx, "ablation", "--impl", impl, "--lengths", ABLATION_LENGTHS,
                name=f"ablation-{impl}")
         if not ctx.dry:
             per[impl] = r
+    # Eager's out-of-memory length, one fresh worker process per probe: probed in the process
+    # that had just run out of memory at 8,192, the search stopped at 4,864 tokens, a lower bound.
     if ctx.dry:
+        hf(ctx, "fits", "--impl", "eager", "--length", "<n>", name="fits-eager-<n>")
         return None
+    eager_rows = per.get("eager", {}).get("rows", [])
+    ran = [x["prompt_len"] for x in eager_rows if x.get("oom") is False and not x.get("error")]
+    ooms = [x["prompt_len"] for x in eager_rows if x.get("oom")]
+    if ran:
+        def probe(n):
+            return bool(hf(ctx, "fits", "--impl", "eager", "--length", n,
+                           name=f"fits-eager-{n}").get("ran"))
+        per.setdefault("eager", {})["oom_search"] = dict(
+            hf_worker.oom_search(None, None, max(ran), min(ooms) if ooms else None,
+                                 OOM_SEARCH_STEP, probe=probe),
+            note="one fresh worker process per probe, so no earlier out-of-memory error "
+                 "fragments the allocator")
     rows = []
     for impl, r in per.items():
         for row in r.get("rows", []):

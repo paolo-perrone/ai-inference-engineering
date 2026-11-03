@@ -368,6 +368,13 @@ class HFTests(unittest.TestCase):
                          ["fmha_cutlassF_bf16_aligned_64x128_rf_sm80(PyTorchMemEffAttention)"])
         self.assertEqual(k["fused_kernels"], ["triton_poi_fused_mul_silu_7"])
 
+    def test_m14_probes_eager_in_fresh_processes(self):
+        p = subprocess.run([sys.executable, str(HERE / "run.py"), "m14", "--dry-run"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("--search", p.stdout)
+        self.assertIn("hf_worker.py fits --impl eager --length '<n>'", p.stdout)
+
     def test_m13_pins_attention_in_both_arms(self):
         p = subprocess.run([sys.executable, str(HERE / "run.py"), "m13", "--dry-run"],
                            capture_output=True, text=True)
@@ -387,6 +394,11 @@ class HFTests(unittest.TestCase):
                 hf_worker.fits = lambda m, t, n, cap=cap: n <= cap
                 r = hf_worker.oom_search(None, None, ran, failed, 256)
                 self.assertEqual((r["longest_ran"], r["oom_length"]), want)
+                seen = []
+                r = hf_worker.oom_search(None, None, ran, failed, 256,
+                                         probe=lambda n, cap=cap: seen.append(n) or n <= cap)
+                self.assertEqual((r["longest_ran"], r["oom_length"]), want)
+                self.assertEqual([p["prompt_len"] for p in r["probes"]], seen)
         finally:
             hf_worker.fits = real
 
