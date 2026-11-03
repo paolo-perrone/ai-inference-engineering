@@ -277,6 +277,63 @@ def oom_search(model, tok, ran, failed, step):
 
 # ------------------------------------------------------------------ measurement 13
 
+SDPA_BACKENDS = ("efficient", "flash", "math", "cudnn")
+
+
+def sdpa_pin(name):
+    """A context that limits PyTorch's scaled_dot_product_attention to one backend, or None.
+
+    torch.compile changes which attention kernel sdpa runs, not just how the layers around it
+    are fused: compiled, transformers 5.17.0 passes an explicit attention mask, FlashAttention
+    refuses a mask ("Flash Attention does not support non-null attn_mask"), and PyTorch drops
+    to its memory-efficient kernel without a warning. Eager decode already runs that kernel
+    (the StaticCache mask), eager prefill runs FlashAttention. Pinning both arms to
+    "efficient" keeps attention the same, so eager against compile measures fusion alone.
+    Measured on an L4, 2026-11-02."""
+    if not name:
+        return None
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    backend = {"efficient": SDPBackend.EFFICIENT_ATTENTION, "flash": SDPBackend.FLASH_ATTENTION,
+               "math": SDPBackend.MATH, "cudnn": SDPBackend.CUDNN_ATTENTION}[name]
+    return lambda: sdpa_kernel([backend])
+
+
+def kernel_category(name):
+    n = name.lower()
+    if "flash" in n or "fmha" in n or "attention" in n:
+        return "attention"
+    if n.startswith("triton") or "triton_" in n:
+        return "compiler-generated (triton)"
+    if any(s in n for s in ("gemm", "gemv", "cutlass", "nvjet", "xmma", "cublas", "splitk",
+                            "sm80_", "sm89_", "sm90_", "ampere_")):
+        return "matmul"
+    if "memcpy" in n or "memset" in n:
+        return "memcpy/memset"
+    return "other (eager elementwise, norm, copy, reduce)"
+
+
+def kernel_summary(averages):
+    """GPU kernels of one profiled call, by category. Takes prof.key_averages() and keeps only
+    device-side entries: an inductor kernel also has a CPU-side launch op of the same name
+    whose self device time repeats the kernel's, which would count it twice."""
+    rows = [e for e in averages
+            if str(getattr(e, "device_type", "")).endswith("CUDA")
+            and (getattr(e, "self_device_time_total", 0) or 0) > 0]
+    cats = {}
+    for e in rows:
+        c = cats.setdefault(kernel_category(e.key), {"kernels": 0, "ms": 0.0})
+        c["kernels"] += int(e.count)
+        c["ms"] += e.self_device_time_total / 1000
+    return {"kernels": sum(int(e.count) for e in rows),
+            "gpu_ms": round(sum(e.self_device_time_total for e in rows) / 1000, 3),
+            "by_category": {k: {"kernels": v["kernels"], "ms": round(v["ms"], 3)}
+                            for k, v in sorted(cats.items(), key=lambda kv: -kv[1]["ms"])},
+            "attention_kernels": sorted({e.key[:160] for e in rows
+                                         if kernel_category(e.key) == "attention"}),
+            "fused_kernels": sorted({e.key[:120] for e in rows
+                                     if kernel_category(e.key).startswith("compiler")})}
+
+
 def _static_cache(model, max_len):
     from transformers import StaticCache
     return StaticCache(config=model.config, max_cache_len=max_len)
@@ -298,6 +355,13 @@ def mode_fusion(a):
         # mode="default": inductor fusion without CUDA graphs ("reduce-overhead" would add
         # graphs), so the comparison isolates fusion.
         fwd = torch.compile(model.forward, mode="default", fullgraph=False)
+    pin = sdpa_pin(a.sdpa_backend)
+    if pin is not None:
+        unpinned = fwd
+
+        def fwd(*args, **kw):
+            with pin():
+                return unpinned(*args, **kw)
 
     # transformers 5.17's forward takes no cache_position: the StaticCache tracks its own
     # length (cache_utils.py StaticLayer.cumulative_length) and reset() rewinds it.
@@ -317,7 +381,8 @@ def mode_fusion(a):
         return statistics.median(per[2:] if len(per) > 4 else per)
 
     result = {"impl": attn_record(model, a.impl), "compile": bool(a.compile), "prompt_len": n,
-              "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend}
+              "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend,
+              "sdpa_backend_pin": a.sdpa_backend}
     try:
         with torch.inference_mode():
             t0 = time.perf_counter()
@@ -330,6 +395,24 @@ def mode_fusion(a):
         result["prefill_ms"], result["prefill_ms_spread"] = common.med_spread(pre)
         result["decode_step_ms"], result["decode_step_ms_spread"] = common.med_spread(dec)
         result["prefill_ms_runs"], result["decode_step_ms_runs"] = pre, dec
+        # One profiled prefill and one profiled decode step after the timed runs: the attention
+        # kernel each arm ran, and the fused kernels compile added.
+        from torch.profiler import ProfilerActivity, profile
+        with torch.inference_mode():
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                out = prefill()
+                torch.cuda.synchronize()
+            result["prefill_kernels"] = kernel_summary(prof.key_averages())
+            nxt = out.logits[:, -1:].argmax(-1)
+            for _ in range(3):
+                out = fwd(input_ids=nxt, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                nxt = out.logits[:, -1:].argmax(-1)
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                fwd(input_ids=nxt, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                torch.cuda.synchronize()
+            result["decode_kernels"] = kernel_summary(prof.key_averages())
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
         result["traceback"] = traceback.format_exc()[-4000:]
@@ -456,6 +539,8 @@ def main():
     ap.add_argument("--runs", type=int, default=common.RUNS)
     ap.add_argument("--compile", type=int, default=0)
     ap.add_argument("--decode-steps", type=int, default=32)
+    ap.add_argument("--sdpa-backend", choices=SDPA_BACKENDS, default=None,
+                    help="fusion: limit sdpa to one attention backend in both arms")
     ap.add_argument("--search", type=int, default=0,
                     help="ablation: find the out-of-memory prompt length to this many tokens")
     ap.add_argument("--out", required=True)

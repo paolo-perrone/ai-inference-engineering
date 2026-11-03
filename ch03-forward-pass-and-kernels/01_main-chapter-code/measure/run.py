@@ -36,6 +36,10 @@ SWEEP = ["mini", 4096, 8192]          # the draft's 1,457 (the real prompt), 4,0
 ABLATION_LENGTHS = "mini,4096,8192"
 ABLATION_IMPLS = ["eager", "sdpa", "flash_attention_2"]
 HF_ATTN_IMPL = "sdpa"   # the transformers arm the chapter presents as FlashAttention (2026-10-29)
+# Exercise 2 pins sdpa to its memory-efficient kernel in both arms: compiled, transformers passes
+# a mask and FlashAttention cannot run, so unpinned the compile arm also changes attention
+# (hf_worker.sdpa_pin; measured on an L4, 2026-11-02).
+HF_FUSION_SDPA_BACKEND = "efficient"
 OOM_SEARCH_STEP = 256                 # the chapter's proximal win is a length, to 256 tokens
 BENCH_INPUT_LEN = 1457                # the draft's command; vllm bench latency uses random IDs
 BENCH_OUTPUT_LEN = 8
@@ -526,19 +530,23 @@ def m13(ctx):
     # it had, and the chapter presents sdpa as the FlashAttention arm.
     for comp in (0, 1):
         r = hf(ctx, "fusion", "--impl", HF_ATTN_IMPL, "--compile", comp,
-               name=f"fusion-{HF_ATTN_IMPL}-compile{comp}")
+               "--sdpa-backend", HF_FUSION_SDPA_BACKEND,
+               name=f"fusion-{HF_ATTN_IMPL}-{HF_FUSION_SDPA_BACKEND}-compile{comp}")
         if ctx.dry:
             continue
         tag = "hf_compile" if comp else "hf_eager"
         for k in ("prefill_ms", "prefill_ms_spread", "decode_step_ms", "decode_step_ms_spread"):
             out[f"{tag}_{k}"] = r.get(k)
         out[f"{tag}_attn"] = r.get("impl")
+        out[f"{tag}_prefill_kernels"] = r.get("prefill_kernels")
+        out[f"{tag}_decode_kernels"] = r.get("decode_kernels")
         out[f"{tag}_torch"] = (r.get("worker_env") or {}).get("torch")
         if r.get("error"):
             out[f"{tag}_error"] = r["error"]
         if r.get("sdpa_backend") and "hf_sdpa_backend" not in out:
             out["hf_sdpa_backend"] = r["sdpa_backend"]
     out["hf_attn_impl"] = HF_ATTN_IMPL
+    out["hf_fusion_sdpa_backend"] = HF_FUSION_SDPA_BACKEND
     for config in ("default", "custom_ops_all", "O0"):
         try:
             s = serve(ctx, config)
@@ -555,7 +563,8 @@ def m13(ctx):
     if ctx.dry:
         return None
     out["note"] = ("draft exercise 2: transformers eager vs torch.compile (mode='default', no "
-                   "CUDA graphs), sdpa attention in both (hf_sdpa_backend names the kernel); "
+                   "CUDA graphs), sdpa pinned to its memory-efficient kernel in both arms "
+                   "(hf_*_prefill_kernels and hf_*_decode_kernels name what ran); "
                    "vLLM default vs -cc.custom_ops=[\"all\"]. The plan's vLLM -O0 arm is "
                    "measured too.")
     return out
@@ -665,7 +674,9 @@ MEASUREMENTS = [
       "generation_config_json"]),
     ("m13", m13, "Fusion on and off", 16, "transformers + vllm",
      ["hf_eager_prefill_ms", "hf_eager_decode_step_ms", "hf_compile_prefill_ms",
-      "hf_compile_decode_step_ms", "hf_sdpa_backend", "vllm_default_prefill_ms",
+      "hf_compile_decode_step_ms", "hf_sdpa_backend", "hf_fusion_sdpa_backend",
+      "hf_eager_prefill_kernels", "hf_eager_decode_kernels", "hf_compile_prefill_kernels",
+      "hf_compile_decode_kernels", "vllm_default_prefill_ms",
       "vllm_custom_ops_all_prefill_ms", "vllm_O0_prefill_ms"]),
     ("m15", m15, "Free memory beside the weights", 2, "transformers", ["free_gb", "total_gb"]),
     ("m14", m14, "The attention ablation", 10, "transformers (+ kernels for flash_attention_2)",
