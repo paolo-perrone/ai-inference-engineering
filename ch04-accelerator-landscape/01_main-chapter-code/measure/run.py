@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Chapter 4's measurements, one subcommand each, on the machine each one names.
+
+  python run.py --list                 the ids that run on a rented NVIDIA L4, in run order
+  python run.py --list --machine spark the ids for another machine: l4, spark, amd, api, none
+  python run.py m01                    one measurement; writes results/m01.json
+  python run.py all                    every id --list prints; one failure never stops the rest
+  python run.py m01 --dry-run          print every command and check the config; no GPU needed
+
+Pins: vLLM 0.30.0, PyTorch 2.13.0, transformers 5.17.0, accelerate 1.16.0, llama.cpp v1.0.0,
+Qwen/Qwen2.5-7B-Instruct in bf16, greedy, the mini-session's first turn: 1,457 prompt tokens
+by chapter 2's estimate and 180 output tokens. Every result carries a run log with the
+accelerator, its driver, the CPU and host memory, and the exact commands.
+
+  m01  the offload ablation, llama.cpp and transformers          rented L4, host RAM > 16 GB
+  m02  the fixture on a DGX Spark, chapter 2's command           DGX Spark
+  m03  the 2 phases under a power cap, swept down from default   rented L4 (root) or DGX Spark
+  m04  output tokens per dollar on the L4, derived               no machine
+  m05  the fixture on an AMD Instinct card, 2 attention backends  rented MI300X or MI355X
+  m06  one 180-token answer timed from Groq and Cerebras APIs    API keys; optional exercise
+"""
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import common  # noqa: E402
+import logparse  # noqa: E402
+
+mini = common.mini
+SERVE_FLAGS = ["--dtype", common.DTYPE, "--generation-config", "vllm"]   # chapter 2's command
+CPU_LAYER_SPLITS = [0, 7, 14]
+THREADS = [2, 4]
+BENCH_DEPTH = 1457           # decode after the mini-session's prompt, chapter 2's estimate
+LLAMA_TAG = common.PINS["llama.cpp"]
+LLAMA_DIR = pathlib.Path(os.environ.get("CH4_LLAMA_DIR", common.RAW / f"llama.cpp-{LLAMA_TAG}"))
+GGUF = pathlib.Path(os.environ.get("CH4_GGUF", common.RAW / "qwen2.5-7b-instruct-bf16.gguf"))
+POWER_CAPS = ["default", 50, "min"]     # watts; the L4's default limit is also its maximum
+AMD_ARMS = {
+    "default": ([], {}),
+    "aiter_fa": (["--attention-backend", "ROCM_AITER_FA"], {"VLLM_ROCM_USE_AITER": "1"}),
+}
+API_PROVIDERS = {   # base URL, the key's variable, the variable naming the model to time
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "CH4_GROQ_MODEL"),
+    "cerebras": ("https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "CH4_CEREBRAS_MODEL"),
+}
+
+
+class Ctx:
+    def __init__(self, dry):
+        self.dry = dry
+        self.commands = []
+
+    def note(self, cmd, what=""):
+        text = common.shell(cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        self.commands.append(text)
+        if self.dry:
+            print(f"  would run{(' (' + what + ')') if what else ''}: {text}")
+
+    def sh(self, cmd, what="", log=None, timeout=7200, check=True, cwd=None, env=None):
+        self.note(cmd, what)
+        if self.dry:
+            return None
+        if log:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with open(log, "w", encoding="utf-8") as f:
+                p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout,
+                                   cwd=cwd, env=env)
+        else:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                               env=env)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"exit {p.returncode}: {common.shell(cmd)}"
+                               + (f"; see {log}" if log else f"\n{(p.stderr or '')[-3000:]}"))
+        return p
+
+
+def engine(ctx, flags, name, env_extra=None):
+    """Start `vllm serve` through chapter 2's harness. Returns (proc, url, cmd, log)."""
+    log = common.RAW / f"serve-{name}-{common.now()}.log"
+    if ctx.dry:
+        env = " ".join(f"{k}={v}" for k, v in (env_extra or {}).items())
+        ctx.note(f"{env + ' ' if env else ''}vllm serve {common.MODEL} --host 127.0.0.1 "
+                 f"--port <free> --no-enable-prefix-caching {common.shell(flags)}", name)
+        return None
+    common.RAW.mkdir(parents=True, exist_ok=True)
+    saved = {k: os.environ.get(k) for k in (env_extra or {})}
+    os.environ.update(env_extra or {})
+    try:
+        proc, url, cmd, logf = mini.start_engine(common.MODEL, list(flags), log)
+    except SystemExit as e:                      # the harness exits on a failed start
+        raise RuntimeError(str(e)) from None
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+    ctx.commands.append(common.shell(cmd))
+    return proc, url, cmd, logf, log
+
+
+def steps(ctx, url, what):
+    if ctx.dry:
+        ctx.note(f"POST /v1/completions x 1 warm-up + {common.RUNS} timed, mini-session prompt, "
+                 f"max_tokens={common.COMPLETION_TOKENS}, temperature 0, ignore_eos, stream", what)
+        return None
+    return mini.measure_steps(url, common.MODEL, common.RUNS)
+
+
+# ------------------------------------------------------------------ m01, the offload ablation
+
+def llama_setup(ctx):
+    """llama.cpp at its pinned tag, built with CUDA, and Qwen2.5-7B converted to a bf16 GGUF."""
+    bench = LLAMA_DIR / "build" / "bin" / "llama-bench"
+    if not (LLAMA_DIR / ".git").exists() or ctx.dry:
+        ctx.sh(["git", "clone", "--depth", "1", "--branch", LLAMA_TAG,
+                "https://github.com/ggml-org/llama.cpp", str(LLAMA_DIR)], "llama.cpp source")
+    if not bench.exists() or ctx.dry:
+        ctx.sh(["cmake", "-S", str(LLAMA_DIR), "-B", str(LLAMA_DIR / "build"), "-DGGML_CUDA=ON",
+                "-DCMAKE_BUILD_TYPE=Release"], "configure", log=common.RAW / "llama-cmake.log")
+        ctx.sh(["cmake", "--build", str(LLAMA_DIR / "build"), "--target", "llama-bench", "-j"],
+               "build llama-bench", log=common.RAW / "llama-build.log")
+    if not GGUF.exists() or ctx.dry:
+        ctx.sh([sys.executable, "-m", "pip", "install", "-r",
+                str(LLAMA_DIR / "requirements" / "requirements-convert_hf_to_gguf.txt")],
+               "converter requirements", log=common.RAW / "convert-pip.log")
+        snap = "<hf snapshot>" if ctx.dry else __import__("huggingface_hub").snapshot_download(common.MODEL)
+        ctx.sh([sys.executable, str(LLAMA_DIR / "convert_hf_to_gguf.py"), str(snap), "--outtype",
+                "bf16", "--outfile", str(GGUF)], "convert to bf16 GGUF",
+               log=common.RAW / "convert.log")
+    return bench
+
+
+def llama_bench_cmd(bench):
+    """One llama-bench call covers the thread check and the 3 splits: every -ngl at every -t.
+
+    -p 0 -n 180 -d 1457 times 180 generated tokens after a 1,457-token context, depth untimed.
+    -nopo 1 turns off op offload, so the CPU computes the layers held in host memory.
+    -r 5 is 5 repetitions. Flags read from llama.cpp v1.0.0, tools/llama-bench/llama-bench.cpp."""
+    ngl = ",".join(str(common.ngl_for_cpu_layers(k)) for k in CPU_LAYER_SPLITS)
+    return [str(bench), "-m", str(GGUF), "-ngl", ngl, "-t", ",".join(map(str, THREADS)),
+            "-p", "0", "-n", str(common.COMPLETION_TOKENS), "-d", str(BENCH_DEPTH),
+            "-r", str(common.RUNS), "-nopo", "1", "-o", "json"]
+
+
+def m01(ctx):
+    f = {}
+    hb = common.RAW / "hostbw.json"
+    ctx.sh([sys.executable, str(HERE / "hostbw.py"), "--threads", ",".join(map(str, THREADS)),
+            "--out", str(hb)], "host and PCIe bandwidth", log=common.RAW / "hostbw.log", check=False)
+    bench = llama_setup(ctx)
+    out = common.RAW / "llama-bench.json"
+    cmd = llama_bench_cmd(bench)
+    if ctx.dry:
+        ctx.note(cmd, "llama-bench, 3 splits x 2 thread counts")
+    else:
+        ctx.note(cmd, "llama-bench")
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        (common.RAW / "llama-bench.stderr.log").write_text(p.stderr, encoding="utf-8")
+        if p.returncode:
+            raise RuntimeError(f"llama-bench exit {p.returncode}; see llama-bench.stderr.log")
+        out.write_text(p.stdout, encoding="utf-8")
+    for k in CPU_LAYER_SPLITS:
+        ctx.sh([sys.executable, str(HERE / "hf_offload.py"), "--cpu-layers", str(k), "--out",
+                str(common.RAW / f"hf-k{k}.json")], f"transformers, {k} layers on the CPU",
+               log=common.RAW / f"hf-k{k}.log", check=False)
+    if ctx.dry:
+        return None
+    hbw = common.read_json(hb) or {}
+    triad = {t["threads"]: t["best_gb_per_s"] for t in hbw.get("triad", [])}
+    f["host_triad_gb_per_s"] = triad
+    f["h2d_gb_per_s"] = {("pinned" if h["pinned"] else "pageable"): h["median_gb_per_s"]
+                         for h in hbw.get("h2d", [])}
+    rows = logparse.llama_bench(out.read_text(encoding="utf-8"))
+    f["llama_build"] = {k: rows[0].get(k) for k in ("build_commit", "build_number", "cpu_info",
+                                                    "gpu_info", "backends")}
+    step = {}
+    for r in rows:
+        k = common.N_LAYERS + 1 - r["n_gpu_layers"]
+        med, spread = logparse.decode_step_ms(r)
+        step[f"k{k}_t{r['n_threads']}"] = {"ms": med, "spread_ms": spread}
+    f["llama_decode_step"] = step
+    s2, s4 = step["k7_t2"]["ms"], step["k7_t4"]["ms"]
+    f["thread_verdict"], f["thread_ratio_4t_over_2t"] = common.thread_verdict(s2, s4)
+    t_used = 4 if f["thread_verdict"] == "shortens" else 2
+    host = triad.get(t_used)
+    if host:
+        f["predicted_step_ms"] = {
+            f"k{k}": {"book_gpu_bw": round(common.predicted_step_ms(k, common.BOOK["l4_hbm_gb_per_s"], host), 1),
+                      "measured_k0": round(step[f"k0_t{t_used}"]["ms"] * (1 - k * common.BOOK["layer_gb"] / common.BOOK["decode_bytes_gb"])
+                                           + k * common.BOOK["layer_gb"] / host * 1000, 1)}
+            for k in CPU_LAYER_SPLITS}
+        f["predicted_with_host_gb_per_s"] = host
+    f["hf_decode_step_ms"] = {}
+    for k in CPU_LAYER_SPLITS:
+        h = common.read_json(common.RAW / f"hf-k{k}.json") or {}
+        f["hf_decode_step_ms"][f"k{k}"] = h.get("decode_step_ms") if h.get("ok") else h.get("error")
+    return f
+
+
+# ------------------------------------------------------------------ m02, the second machine
+
+def m02(ctx):
+    if ctx.dry:
+        ctx.note([sys.executable, str(common.MINI / "measure.py"), "--serve", common.MODEL,
+                  "--serve-args=--generation-config vllm"], "chapter 2's command, graphs off then on")
+        return None
+    try:
+        r = mini.graphs_pair(common.MODEL, common.RUNS, extra=["--generation-config", "vllm"])
+    except SystemExit as e:
+        raise RuntimeError(str(e)) from None
+    on = r["settings"]["graphs_on"]
+    ctx.commands.append(common.shell(on["server_command"]))
+    step, ttft = on["decode_step_ms"], on["ttft_s"]
+    gbs = common.BOOK["decode_bytes_gb"] / (step / 1000)
+    return {"decode_step_ms": step, "decode_step_spread_ms": on["decode_step_spread_ms"],
+            "ttft_s": ttft, "ttft_spread_s": on["ttft_spread_s"],
+            "graphs_off_over_on": r["graphs_off_over_on"],
+            "achieved_gb_per_s": round(gbs, 1),
+            "share_of_273_gb_per_s": round(gbs / common.BOOK["spark_gb_per_s"], 3),
+            "predicted_step_ms_273": round(common.BOOK["decode_bytes_gb"] / common.BOOK["spark_gb_per_s"] * 1000, 1),
+            "prefill_tflops_implied": round(common.BOOK["prefill_ops"] / ttft / 1e12, 1),
+            "ch2_run_log": r.get("run_log")}
+
+
+# ------------------------------------------------------------------ m03, the power cap
+
+def smi_limits():
+    rows = common.parse_nvidia_smi_gpus(common.out(
+        ["nvidia-smi", "--query-gpu=name,driver_version,power.default_limit,power.min_limit,"
+         "power.max_limit", "--format=csv,noheader,nounits"]))
+    if not rows:
+        raise RuntimeError("nvidia-smi printed no GPU")
+    g = rows[0]
+    return float(g["power_default_w"]), float(g["power_min_w"]), float(g["power_max_w"])
+
+
+def cap_watts(caps, default, low, high):
+    out = []
+    for c in caps:
+        w = default if c == "default" else low if c == "min" else float(c)
+        if low <= w <= high and w not in out:
+            out.append(w)
+    return out
+
+
+def set_limit(ctx, watts):
+    cmd = (["sudo", "-n"] if hasattr(os, "geteuid") and os.geteuid() != 0 else []) + \
+        ["nvidia-smi", "-pl", f"{watts:g}"]
+    p = ctx.sh(cmd, f"power limit {watts:g} W", check=False)
+    if p is not None and p.returncode:
+        raise RuntimeError(f"the driver refused {watts:g} W: {(p.stdout + p.stderr).strip()[-500:]}")
+
+
+class Sampler(threading.Thread):
+    """nvidia-smi every 0.5 s: SM clock, memory clock, power draw, limit."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.rows, self.stop = [], threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            s = logparse.smi_sample(common.out(["nvidia-smi", "--query-gpu=clocks.sm,clocks.mem,"
+                                                "power.draw,power.limit", "--format=csv,noheader,nounits"]))
+            if s:
+                self.rows.append(s)
+            time.sleep(0.5)
+
+
+def m03(ctx):
+    if ctx.dry:
+        engine(ctx, SERVE_FLAGS, "powercap")
+        for c in POWER_CAPS:
+            ctx.note(f"nvidia-smi -pl <{c}>", "power limit")
+            steps(ctx, "<url>", f"at {c}")
+        ctx.note("nvidia-smi -pl <default>", "restore")
+        return None
+    default, low, high = smi_limits()
+    f = {"limits_w": {"default": default, "min": low, "max": high}, "caps": {}}
+    proc, url, cmd, logf, _ = engine(ctx, SERVE_FLAGS, "powercap")
+    try:
+        for w in cap_watts(POWER_CAPS, default, low, high):
+            set_limit(ctx, w)
+            time.sleep(2)
+            smp = Sampler()
+            smp.start()
+            try:
+                r = steps(ctx, url, f"{w:g} W")
+            finally:
+                smp.stop.set()
+                smp.join()
+            med = lambda key: common.med_spread([x[key] for x in smp.rows])[0]
+            f["caps"][f"{w:g}"] = {"ttft_s": r["ttft_s"], "decode_step_ms": r["decode_step_ms"],
+                                   "decode_step_spread_ms": r["decode_step_spread_ms"],
+                                   "ttft_spread_s": r["ttft_spread_s"], "sm_mhz_median": med("sm_mhz"),
+                                   "mem_mhz_median": med("mem_mhz"), "power_w_median": med("power_w"),
+                                   "samples": len(smp.rows)}
+    finally:
+        mini.stop_engine(proc, logf)
+        try:
+            set_limit(ctx, default)
+        except RuntimeError as e:
+            f["restore_error"] = str(e)
+    return f
+
+
+# ------------------------------------------------------------------ m04, tokens per dollar
+
+def m04(ctx):
+    step, usd = common.BOOK["l4_decode_step_ms_measured"], common.BOOK["l4_usd_per_hour"]
+    ctx.note(f"1000 / {step} x 3600 / {usd}", "derived, no machine")
+    if ctx.dry:
+        return None
+    return {"kind": "derived", "decode_step_ms": step, "usd_per_hour": usd,
+            "tokens_per_second": round(1000 / step, 2),
+            "output_tokens_per_dollar": round(common.tokens_per_dollar(step, usd)),
+            "inputs_from": "chapter 2's L4 run in examples/mini-session/baseline.json, and its price"}
+
+
+# ------------------------------------------------------------------ m05, the AMD card
+
+def m05(ctx):
+    f = {}
+    for arm, (flags, env) in AMD_ARMS.items():
+        started = engine(ctx, SERVE_FLAGS + flags, f"amd-{arm}", env)
+        if ctx.dry:
+            steps(ctx, "<url>", arm)
+            continue
+        proc, url, cmd, logf, log = started
+        try:
+            r = steps(ctx, url, arm)
+        finally:
+            mini.stop_engine(proc, logf)
+        backend, cands, line = logparse.attention_backend(log.read_text(encoding="utf-8", errors="replace"))
+        f[arm] = {"backend": backend, "candidates": cands, "log_line": line, "env": env,
+                  "decode_step_ms": r["decode_step_ms"], "ttft_s": r["ttft_s"],
+                  "decode_step_spread_ms": r["decode_step_spread_ms"], "ttft_spread_s": r["ttft_spread_s"]}
+    if ctx.dry:
+        return None
+    f["default_over_aiter_decode"] = round(f["default"]["decode_step_ms"] / f["aiter_fa"]["decode_step_ms"], 3)
+    return f
+
+
+# ------------------------------------------------------------------ m06, SRAM chips by API
+
+def api_once(base, key, model, prompt):
+    import urllib.request
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
+                       "max_completion_tokens": common.COMPLETION_TOKENS, "temperature": 0,
+                       "stream": True, "stream_options": {"include_usage": True}}).encode()
+    req = urllib.request.Request(base + "/chat/completions", data=body, headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    t0 = time.monotonic()
+    lines = []
+    with urllib.request.urlopen(req, timeout=300) as r:
+        for raw in r:
+            lines.append((time.monotonic() - t0, raw))
+    return logparse.chat_sse(lines)
+
+
+def api_models(base, key):
+    import urllib.request
+    req = urllib.request.Request(base + "/models", headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return sorted(m["id"] for m in json.loads(r.read()).get("data", []))
+
+
+def m06(ctx):
+    f = {}
+    prompt = common.mini_prompt_text()
+    for name, (base, key_var, model_var) in API_PROVIDERS.items():
+        ctx.note(f"POST {base}/chat/completions x 1 warm-up + {common.RUNS} timed, model=${model_var}, "
+                 f"max_completion_tokens={common.COMPLETION_TOKENS}, temperature 0, stream", name)
+        if ctx.dry:
+            continue
+        key, model = os.environ.get(key_var), os.environ.get(model_var)
+        if not key:
+            f[name] = {"skipped": f"{key_var} is not set"}
+            continue
+        if not model:
+            f[name] = {"error": f"set {model_var} to one of the models this key lists",
+                       "models": api_models(base, key)}
+            continue
+        api_once(base, key, model, prompt)
+        runs = [api_once(base, key, model, prompt) for _ in range(common.RUNS)]
+        step, sp = common.med_spread([x["decode_step_ms"] for x in runs])
+        ttft, tsp = common.med_spread([x["ttft_s"] for x in runs])
+        f[name] = {"model": model, "decode_step_ms": step, "decode_step_spread_ms": sp,
+                   "ttft_s": ttft, "ttft_spread_s": tsp, "per_run": runs,
+                   "kind": "measured from outside: network included, hardware not named by the API"}
+    return None if ctx.dry else f
+
+
+# id, function, title, machine, minutes on that machine (estimates), the fields it must fill
+MEASUREMENTS = [
+    ("m04", m04, "Output tokens per dollar on the L4", "none", 0,
+     ["output_tokens_per_dollar"]),
+    ("m01", m01, "The offload ablation: 0, 7 and 14 layers in host memory", "l4", 45,
+     ["host_triad_gb_per_s", "h2d_gb_per_s", "llama_decode_step", "thread_verdict",
+      "predicted_step_ms", "hf_decode_step_ms"]),
+    ("m03", m03, "The 2 phases under a power cap", "l4", 10,
+     ["limits_w", "caps"]),
+    ("m02", m02, "The fixture on a DGX Spark", "spark", 15,
+     ["decode_step_ms", "ttft_s", "share_of_273_gb_per_s", "prefill_tflops_implied"]),
+    ("m05", m05, "The fixture on an AMD Instinct card, default and AITER attention", "amd", 25,
+     ["default", "aiter_fa", "default_over_aiter_decode"]),
+    ("m06", m06, "One answer timed from Groq and Cerebras", "api", 2, []),
+]
+BY_ID = {m[0]: m for m in MEASUREMENTS}
+MACHINES = ("l4", "spark", "amd", "api", "none")
+
+
+def run_one(mid, dry):
+    _, fn, title, machine, est, fields = BY_ID[mid]
+    ctx = Ctx(dry)
+    print(f"{mid}: {title}  [{machine}; about {est} minutes]")
+    payload = {"id": mid, "title": title, "machine": machine}
+    try:
+        got = fn(ctx)
+        if dry:
+            return 0
+        payload["fields"] = got
+        missing = [k for k in fields if (got or {}).get(k) is None]
+        if missing:
+            payload["missing_fields"] = missing
+        ok = not missing
+    except Exception as e:
+        if dry:
+            print(f"  DRY-RUN FAILED: {type(e).__name__}: {e}")
+            return 1
+        payload["error"] = f"{type(e).__name__}: {e}"
+        payload["traceback"] = traceback.format_exc()[-6000:]
+        ok = False
+    payload["commands"] = ctx.commands
+    payload["run_log"] = common.run_log()
+    path = common.write_result(mid, payload)
+    print(f"  {'ok' if ok else 'FAILED or incomplete (recorded in the file)'}: {path}")
+    return 0 if ok else 1
+
+
+def dry_checks():
+    problems = []
+    if [common.ngl_for_cpu_layers(k) for k in CPU_LAYER_SPLITS] != [29, 22, 15]:
+        problems.append("the -ngl mapping no longer gives 29, 22, 15 for 0, 7, 14 CPU layers")
+    if mini.count_tokens(common.mini_prompt_text()) != BENCH_DEPTH:
+        problems.append("the mini-session prompt no longer estimates to 1,457 tokens")
+    if sorted(BY_ID) != [f"m{i:02d}" for i in range(1, 7)]:
+        problems.append(f"measurement ids are not m01..m06: {sorted(BY_ID)}")
+    return problems
+
+
+def ids_for(machine):
+    want = {"l4": ("l4", "none")}.get(machine, (machine,))
+    return [m[0] for m in MEASUREMENTS if m[3] in want]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("what", nargs="?", help="a measurement id, or 'all' for every id --list prints")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--machine", default="l4", choices=MACHINES)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    if a.list:
+        print("\n".join(ids_for(a.machine)))
+        return 0
+    if not a.what:
+        ap.print_help()
+        return 2
+    ids = ids_for(a.machine) if a.what == "all" else [a.what]
+    if any(i not in BY_ID for i in ids):
+        print(f"unknown measurement {a.what}; see --list", file=sys.stderr)
+        return 2
+    if a.dry_run:
+        for p in dry_checks():
+            print("CONFIG PROBLEM:", p)
+        if dry_checks():
+            return 1
+    rc = 0
+    for mid in ids:
+        rc |= run_one(mid, a.dry_run)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

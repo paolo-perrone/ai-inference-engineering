@@ -15,6 +15,7 @@ import argparse, datetime, json, os, shutil, subprocess, sys, time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CHAPTERS = [  # (chapter, folder holding measure/run.py), cheapest first
     ("ch03", "ch03-forward-pass-and-kernels"),
+    ("ch04", "ch04-accelerator-landscape"),   # --list prints its L4 ids only
     ("ch05", "ch05-model-level-optimization"),
     ("ch06", "ch06-kv-cache"),
     ("ch07", "ch07-batching-and-scheduling"),
