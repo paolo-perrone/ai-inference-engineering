@@ -1,0 +1,168 @@
+{
+  "id": "m01",
+  "title": "The offload ablation: 0, 7 and 14 layers in host memory",
+  "machine": "l4",
+  "fields": {
+    "host_triad_gb_per_s": {
+      "2": 56.3,
+      "4": 99.42,
+      "48": 16.45
+    },
+    "h2d_gb_per_s": {
+      "pinned": 13.32,
+      "pageable": 13.05
+    },
+    "llama_build": {
+      "build_commit": "b1b770d",
+      "build_number": 1,
+      "cpu_info": "AMD EPYC 9254 24-Core Processor",
+      "gpu_info": "NVIDIA L4",
+      "backends": "CUDA"
+    },
+    "llama_decode_step": {
+      "k0_t2": {
+        "ms": 55.37,
+        "spread_ms": 0.029
+      },
+      "k0_t4": {
+        "ms": 55.408,
+        "spread_ms": 0.025
+      },
+      "k7_t2": {
+        "ms": 110.032,
+        "spread_ms": 1.119
+      },
+      "k7_t4": {
+        "ms": 81.15,
+        "spread_ms": 12.727
+      },
+      "k14_t2": {
+        "ms": 164.74,
+        "spread_ms": 4.614
+      },
+      "k14_t4": {
+        "ms": 107.399,
+        "spread_ms": 5.791
+      }
+    },
+    "thread_verdict": "shortens",
+    "thread_ratio_4t_over_2t": 0.738,
+    "predicted_step_ms": {
+      "k0_t2": {
+        "predicted_ms": 55.4,
+        "measured_ms": 55.37,
+        "measured_over_predicted": 1.0,
+        "host_gb_per_s": 56.3
+      },
+      "k7_t2": {
+        "predicted_ms": 100.3,
+        "measured_ms": 110.032,
+        "measured_over_predicted": 1.097,
+        "host_gb_per_s": 56.3
+      },
+      "k14_t2": {
+        "predicted_ms": 145.3,
+        "measured_ms": 164.74,
+        "measured_over_predicted": 1.134,
+        "host_gb_per_s": 56.3
+      },
+      "k0_t4": {
+        "predicted_ms": 55.4,
+        "measured_ms": 55.408,
+        "measured_over_predicted": 1.0,
+        "host_gb_per_s": 99.42
+      },
+      "k7_t4": {
+        "predicted_ms": 75.3,
+        "measured_ms": 81.15,
+        "measured_over_predicted": 1.077,
+        "host_gb_per_s": 99.42
+      },
+      "k14_t4": {
+        "predicted_ms": 95.2,
+        "measured_ms": 107.399,
+        "measured_over_predicted": 1.128,
+        "host_gb_per_s": 99.42
+      }
+    },
+    "prediction_worst_error": 0.134,
+    "hf_decode_step_ms": {
+      "k0": 59.9,
+      "k7": 349.79,
+      "k14": 657.38
+    },
+    "hf_partial": {
+      "k0": 59.9,
+      "k7": 349.79,
+      "k14": 657.38
+    }
+  },
+  "commands": [
+    "/usr/bin/python3 /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/hostbw.py --threads 2,4 --out /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/hostbw.json",
+    "git clone --depth 1 --branch v1.0.0 https://github.com/ggml-org/llama.cpp /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0",
+    "cmake -S /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0 -B /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0/build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release",
+    "cmake --build /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0/build --target llama-bench -j",
+    "/usr/bin/python3 -m venv /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/convert-venv",
+    "/workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/convert-venv/bin/python -m pip install -r /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0/requirements/requirements-convert_hf_to_gguf.txt",
+    "/workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/convert-venv/bin/python /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0/convert_hf_to_gguf.py /workspace/hf/hub/models--Qwen--Qwen2.5-7B-Instruct/snapshots/a09a35458c702b33eeacc393d103063234e8bc28 --outtype bf16 --outfile /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/qwen2.5-7b-instruct-bf16.gguf",
+    "/workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/llama.cpp-v1.0.0/build/bin/llama-bench -m /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/qwen2.5-7b-instruct-bf16.gguf -ngl 29,22,15 -t 2,4 -p 0 -n 180 -d 1457 -r 5 -nopo 1 -o json",
+    "/usr/bin/python3 /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/hf_offload.py --cpu-layers 0 --out /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/hf-k0.json",
+    "/usr/bin/python3 /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/hf_offload.py --cpu-layers 7 --out /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/hf-k7.json",
+    "/usr/bin/python3 /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/hf_offload.py --cpu-layers 14 --out /workspace/aie/ch04-accelerator-landscape/01_main-chapter-code/measure/results/raw/hf-k14.json"
+  ],
+  "run_log": {
+    "utc": "20261127T190908Z",
+    "accelerator": {
+      "vendor": "nvidia",
+      "gpus": [
+        {
+          "name": "NVIDIA L4",
+          "driver": "595.112.07",
+          "power_default_w": "72.00",
+          "power_min_w": "40.00",
+          "power_max_w": "72.00"
+        }
+      ],
+      "cuda_supported_by_driver": "13.2"
+    },
+    "host": {
+      "machine": "x86_64",
+      "logical_cpus": 48,
+      "Model name": "AMD EPYC 9254 24-Core Processor",
+      "Thread(s) per core": "2",
+      "Core(s) per socket": "24",
+      "Socket(s)": "1",
+      "L3 cache": "128 MiB (4 instances)",
+      "NUMA node(s)": "1",
+      "mem_total_gb": 527.9
+    },
+    "torch_cuda_hip": "13.0 None",
+    "python": "3.12.3",
+    "versions": {
+      "vllm": null,
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0"
+    },
+    "pins": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0",
+      "llama.cpp": "v1.0.0"
+    },
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "dtype": "bfloat16",
+    "argv": [
+      "/usr/bin/python3",
+      "run.py",
+      "m01"
+    ],
+    "vllm_env": {}
+  },
+  "fields_rebuilt": {
+    "from": "results/raw of the run above, copied off the pod",
+    "by": "CH4_REUSE_RAW=1 python run.py m01 at commit 2f35a22",
+    "utc": "2026-11-27"
+  }
+}

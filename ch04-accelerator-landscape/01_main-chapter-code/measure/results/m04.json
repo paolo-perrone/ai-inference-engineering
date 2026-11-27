@@ -1,0 +1,66 @@
+{
+  "id": "m04",
+  "title": "Output tokens per dollar on the L4",
+  "machine": "none",
+  "fields": {
+    "kind": "derived",
+    "decode_step_ms": 56.77,
+    "usd_per_hour": 0.71,
+    "tokens_per_second": 17.61,
+    "output_tokens_per_dollar": 89315,
+    "inputs_from": "chapter 2's L4 run, recorded in examples/mini-session/baseline.json on the main branch (commit 7fe31fa), and chapter 2's rental price"
+  },
+  "commands": [
+    "1000 / 56.77 x 3600 / 0.71"
+  ],
+  "run_log": {
+    "utc": "20261127T182420Z",
+    "accelerator": {
+      "vendor": "nvidia",
+      "gpus": [
+        {
+          "name": "NVIDIA L4",
+          "driver": "595.112.07",
+          "power_default_w": "72.00",
+          "power_min_w": "40.00",
+          "power_max_w": "72.00"
+        }
+      ],
+      "cuda_supported_by_driver": "13.2"
+    },
+    "host": {
+      "machine": "x86_64",
+      "logical_cpus": 48,
+      "Model name": "AMD EPYC 9254 24-Core Processor",
+      "Thread(s) per core": "2",
+      "Core(s) per socket": "24",
+      "Socket(s)": "1",
+      "L3 cache": "128 MiB (4 instances)",
+      "NUMA node(s)": "1",
+      "mem_total_gb": 527.9
+    },
+    "torch_cuda_hip": "13.0 None",
+    "python": "3.12.3",
+    "versions": {
+      "vllm": null,
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0"
+    },
+    "pins": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0",
+      "llama.cpp": "v1.0.0"
+    },
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "dtype": "bfloat16",
+    "argv": [
+      "/usr/bin/python3",
+      "run.py",
+      "m04"
+    ],
+    "vllm_env": {}
+  }
+}
