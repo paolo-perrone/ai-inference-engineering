@@ -14,6 +14,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import types
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -130,6 +131,71 @@ class ChatStream(unittest.TestCase):
             logparse.chat_sse([(0.1, self.line("a")), (0.2, self.line("b"))])
 
 
+class FailurePaths(unittest.TestCase):
+    """The paths the first review found unguarded (2026-11-26)."""
+
+    def test_failed_worker_is_missing(self):
+        self.assertIsNone(run.number_or_none({"ok": False, "error": "AssertionError: no CUDA"}, "decode_step_ms"))
+        self.assertIsNone(run.number_or_none(None, "decode_step_ms"))
+        self.assertIsNone(run.number_or_none({"ok": True, "decode_step_ms": "n/a"}, "decode_step_ms"))
+        self.assertEqual(run.number_or_none({"ok": True, "decode_step_ms": 255.1}, "decode_step_ms"), 255.1)
+
+    def test_m01_marks_failed_hf_incomplete(self):
+        import tempfile, unittest.mock as um
+        with tempfile.TemporaryDirectory() as d:
+            raw = pathlib.Path(d)
+            rows = [bench_row(common.ngl_for_cpu_layers(k), t, [int(9e9)] * 5)
+                    for k in (0, 7, 14) for t in (2, 4)]
+            def fake_sh(ctx, cmd, what="", log=None, **kw):
+                ctx.commands.append(str(cmd))
+                if "hostbw.py" in str(cmd):
+                    (raw / "hostbw.json").write_text(json.dumps({"ok": True,
+                        "triad": [{"threads": 2, "best_gb_per_s": 15.0}, {"threads": 4, "best_gb_per_s": 15.0}],
+                        "h2d": [{"pinned": True, "median_gb_per_s": 12.0}]}))
+                if "hf_offload.py" in str(cmd):
+                    k = cmd[cmd.index("--cpu-layers") + 1]
+                    (raw / f"hf-k{k}.json").write_text(json.dumps({"ok": False, "error": "boom"}))
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            fake_bench = types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+            with um.patch.object(common, "RAW", raw), um.patch.object(run.Ctx, "sh", fake_sh), \
+                    um.patch.object(run, "llama_setup", lambda ctx: pathlib.Path("/x/llama-bench")), \
+                    um.patch.object(run.subprocess, "run", lambda *a, **k: fake_bench):
+                got = run.m01(run.Ctx(False))
+        self.assertIsNone(got["hf_decode_step_ms"])
+        self.assertEqual(got["hf_errors"]["k7"], "boom")
+        self.assertEqual(got["thread_verdict"], "holds")
+
+    def test_power_limits_not_supported(self):
+        import unittest.mock as um
+        with um.patch.object(common, "out", lambda *a, **k: "[N/A], [N/A], [N/A], [N/A]"):
+            self.assertEqual(run.smi_limits(), (None, None, None, None))
+
+    def test_limit_read_back_mismatch(self):
+        import unittest.mock as um
+        ok = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with um.patch.object(run.Ctx, "sh", lambda *a, **k: ok), \
+                um.patch.object(common, "out", lambda *a, **k: "72.00, 72.00, 40.00, 72.00"):
+            with self.assertRaises(RuntimeError):
+                run.set_limit(run.Ctx(False), 50)
+            run.set_limit(run.Ctx(False), 72)
+
+    def test_reasoning_tokens_count_as_arrivals(self):
+        def ln(delta, usage=None):
+            m = {"choices": [{"index": 0, "delta": delta}] if delta else []}
+            if usage:
+                m["usage"] = usage
+            return b"data: " + json.dumps(m).encode()
+        r = logparse.chat_sse([(0.1, ln({"reasoning": "hm"})), (0.2, ln({"content": "a"})),
+                               (0.3, ln({"content": "b"})), (0.3, ln(None, {"completion_tokens": 3}))])
+        self.assertEqual(r["ttft_s"], 0.1)
+        self.assertEqual(r["reasoning_chunks"], 1)
+
+    def test_aiter_arm_isolates_attention(self):
+        env = run.AMD_ARMS["aiter_fa"][1]
+        for k in ("VLLM_ROCM_USE_AITER_LINEAR", "VLLM_ROCM_USE_AITER_TRITON_GEMM", "VLLM_ROCM_USE_AITER_RMSNORM"):
+            self.assertEqual(env[k], "0")
+
+
 class Smi(unittest.TestCase):
     def test_sample(self):
         self.assertEqual(logparse.smi_sample("2040, 6251, 71.52, 72.00\n"),
@@ -153,7 +219,7 @@ class Contract(unittest.TestCase):
     def test_ids_and_machines(self):
         self.assertEqual(sorted(run.BY_ID), [f"m{i:02d}" for i in range(1, 7)])
         self.assertEqual(run.ids_for("l4"), ["m04", "m01", "m03"])
-        self.assertEqual(run.ids_for("spark"), ["m02"])
+        self.assertEqual(run.ids_for("spark"), ["m03", "m02"])
         self.assertEqual(run.dry_checks(), [])
 
     def test_dry_run_every_id(self):

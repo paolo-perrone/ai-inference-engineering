@@ -32,10 +32,12 @@ Minutes are estimates for a first run, model already downloaded, not measurement
 |---|---|---|---|
 | m04 | Output tokens per dollar on the L4 at a batch of one, from chapter 2's measured 56.77 ms step and 0.71 dollars an hour | none | 0 |
 | m01 | The offload ablation. Host memory bandwidth (a STREAM-style triad at 2 and 4 threads and at all threads) and host-to-GPU bandwidth (pinned and pageable). Then llama.cpp's decode step with 0, 7 and 14 of 28 layers in host memory, each at 2 and at 4 CPU threads, and the thread verdict. Then the same 3 splits in transformers, where accelerate copies CPU-mapped layers to the GPU every pass | rented L4, more than 16 GB of host memory | 45 |
-| m03 | TTFT and decode step at the default power limit, 50 W and the card's minimum, with the SM clock, memory clock and power draw sampled every 0.5 s; the limit is restored at the end | rented L4 with root, or a DGX Spark | 10 |
+| m03 | TTFT and decode step at the default power limit, 50 W and the card's minimum, with the SM clock, memory clock, power draw and applied limit sampled every 0.5 s. Each cap is read back after it is set, a cap the card did not apply is recorded as that cap's error, and the limit the card had before the run is restored. A machine whose driver prints no power limit records `unsupported` | rented L4 with root, or a DGX Spark (`--machine spark`) | 10 |
 | m02 | Chapter 2's command on a DGX Spark: decode step, TTFT, the bandwidth the step reaches as a share of 273 GB/s, and the prefill TFLOPS its TTFT implies, since NVIDIA prints no dense bf16 rate for the Spark | DGX Spark | 15 |
-| m05 | The fixture under vLLM 0.30.0 on ROCm twice: default flags, then `VLLM_ROCM_USE_AITER=1` with `--attention-backend ROCM_AITER_FA`; the startup log line naming each run's backend | rented MI300X or MI355X | 25 |
+| m05 | The fixture under vLLM 0.30.0 on ROCm twice: default flags with every inherited `VLLM_ROCM_USE_AITER*` variable cleared, then `VLLM_ROCM_USE_AITER=1` with AITER's linear, Triton GEMM and RMSNorm kernels switched off and `--attention-backend ROCM_AITER_FA`, so the 2 runs differ in attention only; the startup log line naming each run's backend, and every `VLLM_*` variable in effect | rented MI300X or MI355X | 25 |
 | m06 | One 180-token answer from Groq's and Cerebras's APIs, timed from outside: TTFT and the step per token | API keys in `GROQ_API_KEY` and `CEREBRAS_API_KEY`, the model in `CH4_GROQ_MODEL` and `CH4_CEREBRAS_MODEL` | 2 |
+
+A failed arm, cap or provider is recorded in its own entry and the others still run, and a measurement with any entry missing is marked incomplete.
 
 `run.py --list` prints the L4 ids, so `examples/colab/run_all.py` runs m04, m01 and m03 in the
 same rented L4 session as the other chapters. m02, m05 and m06 run on their own machines with
@@ -49,17 +51,22 @@ same rented L4 session as the other chapters. m02, m05 and m06 run on their own 
   1,457-token context, and the depth prefill runs before the timer starts
   (`tools/llama-bench/llama-bench.cpp`). `-nopo 1` turns off op offload, so the CPU computes the
   layers it holds. The run builds llama-bench with CUDA and converts the model with
-  `convert_hf_to_gguf.py --outtype bf16`, both at the tag.
+  `convert_hf_to_gguf.py --outtype bf16`, both at the tag, and refuses a clone at another tag.
+  The converter's requirements pin their own torch and transformers, so they install into a venv
+  under `results/raw/` and never into the interpreter the measurements use.
 - **The thread verdict.** If the 7-layer step at 4 threads stays within 5 percent of the step at
   2 threads, the verdict is `holds`: the CPU's layers wait on memory, and the chapter's 2-term sum
   stands. Otherwise `shortens`: the CPU's arithmetic sets the second term. The 5 percent is this
   folder's choice; the ratio is recorded beside it.
 - **accelerate 1.16.0.** A layer the device map sends to the CPU is copied to the GPU before
   every forward pass (`big_modeling.py`, lines 396 to 401), so the transformers arm times the
-  PCIe link.
+  PCIe link. It runs greedy with Qwen's repetition penalty of 1.05 turned off, as vLLM's
+  `--generation-config vllm` does.
 - **vLLM 0.30.0 on ROCm.** `vllm/platforms/rocm.py`, `_get_backend_priorities`, lists
   `ROCM_ATTN` first for a decoder model; `VLLM_ROCM_USE_AITER` defaults to off (`envs.py`), and
   with it on, `ROCM_AITER_FA` still ranks below `ROCM_ATTN`, so the second run names it with
   `--attention-backend`.
+- **Reasoning models over the APIs.** A `reasoning` or `reasoning_content` delta counts as a token
+  arriving, since `completion_tokens` counts both kinds; the result records whether any arrived.
 - **Not checked against their documentation:** the Groq and Cerebras request fields
   (`max_completion_tokens`, `stream_options`). A refused field shows as the run's error.

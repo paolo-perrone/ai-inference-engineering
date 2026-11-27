@@ -55,7 +55,7 @@ def chat_sse(lines_with_times):
     usage chunk (stream_options.include_usage) carries completion_tokens; a provider may put
     several tokens in one chunk, so the step divides by tokens, never by chunks."""
     first = last = None
-    chunks, usage = 0, {}
+    chunks, reasoning, usage = 0, 0, {}
     for t, raw in lines_with_times:
         raw = raw.strip()
         if not raw.startswith(b"data:"):
@@ -66,15 +66,21 @@ def chat_sse(lines_with_times):
         msg = json.loads(data)
         usage = msg.get("usage") or (msg.get("x_groq") or {}).get("usage") or usage
         for ch in msg.get("choices") or []:
-            if (ch.get("delta") or {}).get("content"):
+            delta = ch.get("delta") or {}
+            # a reasoning model streams its reasoning first, and completion_tokens counts both
+            # kinds, so a reasoning token is a token arriving too
+            think = delta.get("reasoning") or delta.get("reasoning_content")
+            if delta.get("content") or think:
                 last = t
                 first = t if first is None else first
                 chunks += 1
+                reasoning += 1 if think else 0
     tokens = usage.get("completion_tokens")
     if first is None or not tokens or tokens < 2:
         raise ValueError("the stream carried fewer than 2 tokens, or no usage count")
     return {"ttft_s": round(first, 4), "decode_step_ms": round((last - first) * 1000 / (tokens - 1), 3),
-            "completion_tokens": tokens, "chunks": chunks, "prompt_tokens": usage.get("prompt_tokens")}
+            "completion_tokens": tokens, "chunks": chunks, "reasoning_chunks": reasoning,
+            "prompt_tokens": usage.get("prompt_tokens")}
 
 
 def smi_sample(text):

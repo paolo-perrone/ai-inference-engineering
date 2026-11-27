@@ -55,6 +55,10 @@ def main():
                                                      device_map=res["device_map"])
         model.generation_config.eos_token_id = None      # decode all 180 tokens every run
         model.generation_config.pad_token_id = tok.pad_token_id or tok.eos_token_id
+        # greedy with no repetition penalty, the setting vLLM's --generation-config vllm runs
+        # (Qwen's generation_config.json sets 1.05 and sampling fields that greedy ignores)
+        gc = model.generation_config
+        gc.repetition_penalty, gc.temperature, gc.top_p, gc.top_k = 1.0, None, None, None
         ids = tok(common.mini_prompt_text(), return_tensors="pt").input_ids.to("cuda:0")
         res["prompt_tokens"] = int(ids.shape[1])
         n = common.COMPLETION_TOKENS

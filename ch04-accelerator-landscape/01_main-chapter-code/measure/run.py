@@ -43,9 +43,14 @@ LLAMA_TAG = common.PINS["llama.cpp"]
 LLAMA_DIR = pathlib.Path(os.environ.get("CH4_LLAMA_DIR", common.RAW / f"llama.cpp-{LLAMA_TAG}"))
 GGUF = pathlib.Path(os.environ.get("CH4_GGUF", common.RAW / "qwen2.5-7b-instruct-bf16.gguf"))
 POWER_CAPS = ["default", 50, "min"]     # watts; the L4's default limit is also its maximum
+# The AITER arm turns AITER on for attention only. VLLM_ROCM_USE_AITER=1 also enables AITER's
+# GEMM, linear and RMSNorm kernels, whose switches default to True (vLLM 0.30.0, envs.py), so
+# those 3 are set off; the default arm clears every inherited VLLM_ROCM_USE_AITER* variable.
 AMD_ARMS = {
     "default": ([], {}),
-    "aiter_fa": (["--attention-backend", "ROCM_AITER_FA"], {"VLLM_ROCM_USE_AITER": "1"}),
+    "aiter_fa": (["--attention-backend", "ROCM_AITER_FA"],
+                 {"VLLM_ROCM_USE_AITER": "1", "VLLM_ROCM_USE_AITER_LINEAR": "0",
+                  "VLLM_ROCM_USE_AITER_TRITON_GEMM": "0", "VLLM_ROCM_USE_AITER_RMSNORM": "0"}),
 }
 API_PROVIDERS = {   # base URL, the key's variable, the variable naming the model to time
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "CH4_GROQ_MODEL"),
@@ -57,6 +62,7 @@ class Ctx:
     def __init__(self, dry):
         self.dry = dry
         self.commands = []
+        self.env_in_effect = None
 
     def note(self, cmd, what=""):
         text = common.shell(cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
@@ -82,8 +88,11 @@ class Ctx:
         return p
 
 
-def engine(ctx, flags, name, env_extra=None):
-    """Start `vllm serve` through chapter 2's harness. Returns (proc, url, cmd, log)."""
+def engine(ctx, flags, name, env_extra=None, clear_prefix=None):
+    """Start `vllm serve` through chapter 2's harness. Returns (proc, url, cmd, logf, log).
+
+    clear_prefix: environment variables starting with it are unset for this engine, so an
+    image's own settings cannot change the arm."""
     log = common.RAW / f"serve-{name}-{common.now()}.log"
     if ctx.dry:
         env = " ".join(f"{k}={v}" for k, v in (env_extra or {}).items())
@@ -91,8 +100,12 @@ def engine(ctx, flags, name, env_extra=None):
                  f"--port <free> --no-enable-prefix-caching {common.shell(flags)}", name)
         return None
     common.RAW.mkdir(parents=True, exist_ok=True)
-    saved = {k: os.environ.get(k) for k in (env_extra or {})}
+    cleared = [k for k in os.environ if clear_prefix and k.startswith(clear_prefix)]
+    saved = {k: os.environ.get(k) for k in list(env_extra or {}) + cleared}
+    for k in cleared:
+        os.environ.pop(k)
     os.environ.update(env_extra or {})
+    ctx.env_in_effect = {k: v for k, v in os.environ.items() if k.startswith("VLLM_")}
     try:
         proc, url, cmd, logf = mini.start_engine(common.MODEL, list(flags), log)
     except SystemExit as e:                      # the harness exits on a failed start
@@ -114,23 +127,36 @@ def steps(ctx, url, what):
 
 # ------------------------------------------------------------------ m01, the offload ablation
 
+CONVERT_VENV = common.RAW / "convert-venv"
+
+
 def llama_setup(ctx):
-    """llama.cpp at its pinned tag, built with CUDA, and Qwen2.5-7B converted to a bf16 GGUF."""
+    """llama.cpp at its pinned tag, built with CUDA, and Qwen2.5-7B converted to a bf16 GGUF.
+
+    The converter's requirements pin their own torch, transformers and numpy (v1.0.0,
+    requirements/requirements-convert_hf_to_gguf.txt), so they go into a venv of their own
+    and never into the interpreter the measurements run on."""
     bench = LLAMA_DIR / "build" / "bin" / "llama-bench"
     if not (LLAMA_DIR / ".git").exists() or ctx.dry:
         ctx.sh(["git", "clone", "--depth", "1", "--branch", LLAMA_TAG,
                 "https://github.com/ggml-org/llama.cpp", str(LLAMA_DIR)], "llama.cpp source")
+    if not ctx.dry:
+        tag = common.out(["git", "-C", str(LLAMA_DIR), "describe", "--tags", "--exact-match"])
+        if tag != LLAMA_TAG:
+            raise RuntimeError(f"{LLAMA_DIR} is at {tag or 'no tag'}, not {LLAMA_TAG}")
     if not bench.exists() or ctx.dry:
         ctx.sh(["cmake", "-S", str(LLAMA_DIR), "-B", str(LLAMA_DIR / "build"), "-DGGML_CUDA=ON",
                 "-DCMAKE_BUILD_TYPE=Release"], "configure", log=common.RAW / "llama-cmake.log")
         ctx.sh(["cmake", "--build", str(LLAMA_DIR / "build"), "--target", "llama-bench", "-j"],
                "build llama-bench", log=common.RAW / "llama-build.log")
     if not GGUF.exists() or ctx.dry:
-        ctx.sh([sys.executable, "-m", "pip", "install", "-r",
+        vpy = CONVERT_VENV / "bin" / "python"
+        ctx.sh([sys.executable, "-m", "venv", str(CONVERT_VENV)], "converter venv")
+        ctx.sh([str(vpy), "-m", "pip", "install", "-r",
                 str(LLAMA_DIR / "requirements" / "requirements-convert_hf_to_gguf.txt")],
-               "converter requirements", log=common.RAW / "convert-pip.log")
+               "converter requirements, in the venv", log=common.RAW / "convert-pip.log")
         snap = "<hf snapshot>" if ctx.dry else __import__("huggingface_hub").snapshot_download(common.MODEL)
-        ctx.sh([sys.executable, str(LLAMA_DIR / "convert_hf_to_gguf.py"), str(snap), "--outtype",
+        ctx.sh([str(vpy), str(LLAMA_DIR / "convert_hf_to_gguf.py"), str(snap), "--outtype",
                 "bf16", "--outfile", str(GGUF)], "convert to bf16 GGUF",
                log=common.RAW / "convert.log")
     return bench
@@ -148,13 +174,35 @@ def llama_bench_cmd(bench):
             "-r", str(common.RUNS), "-nopo", "1", "-o", "json"]
 
 
+def fresh(path):
+    """Remove a worker's earlier output, so a killed worker cannot leave last run's file."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    return path
+
+
+def number_or_none(worker_result, key):
+    """The worker's value when it finished and the value is a number, else None, so the
+    run's missing-field check counts it."""
+    v = (worker_result or {}).get(key)
+    return v if (worker_result or {}).get("ok") and isinstance(v, (int, float)) else None
+
+
 def m01(ctx):
     f = {}
     hb = common.RAW / "hostbw.json"
+    if not ctx.dry:
+        fresh(hb)
+        for k in CPU_LAYER_SPLITS:
+            fresh(common.RAW / f"hf-k{k}.json")
     ctx.sh([sys.executable, str(HERE / "hostbw.py"), "--threads", ",".join(map(str, THREADS)),
             "--out", str(hb)], "host and PCIe bandwidth", log=common.RAW / "hostbw.log", check=False)
     bench = llama_setup(ctx)
     out = common.RAW / "llama-bench.json"
+    if not ctx.dry:
+        fresh(out)
     cmd = llama_bench_cmd(bench)
     if ctx.dry:
         ctx.note(cmd, "llama-bench, 3 splits x 2 thread counts")
@@ -172,10 +220,13 @@ def m01(ctx):
     if ctx.dry:
         return None
     hbw = common.read_json(hb) or {}
-    triad = {t["threads"]: t["best_gb_per_s"] for t in hbw.get("triad", [])}
-    f["host_triad_gb_per_s"] = triad
-    f["h2d_gb_per_s"] = {("pinned" if h["pinned"] else "pageable"): h["median_gb_per_s"]
-                         for h in hbw.get("h2d", [])}
+    ok_bw = bool(hbw.get("ok"))
+    triad = {t["threads"]: t["best_gb_per_s"] for t in hbw.get("triad", [])} if ok_bw else {}
+    f["host_triad_gb_per_s"] = triad or None
+    f["h2d_gb_per_s"] = ({("pinned" if h["pinned"] else "pageable"): h["median_gb_per_s"]
+                          for h in hbw.get("h2d", [])} or None) if ok_bw else None
+    if not ok_bw:
+        f["hostbw_error"] = hbw.get("error", "hostbw.py wrote no result; see hostbw.log")
     rows = logparse.llama_bench(out.read_text(encoding="utf-8"))
     f["llama_build"] = {k: rows[0].get(k) for k in ("build_commit", "build_number", "cpu_info",
                                                     "gpu_info", "backends")}
@@ -196,10 +247,16 @@ def m01(ctx):
                                            + k * common.BOOK["layer_gb"] / host * 1000, 1)}
             for k in CPU_LAYER_SPLITS}
         f["predicted_with_host_gb_per_s"] = host
-    f["hf_decode_step_ms"] = {}
+    hf_steps, hf_errors = {}, {}
     for k in CPU_LAYER_SPLITS:
         h = common.read_json(common.RAW / f"hf-k{k}.json") or {}
-        f["hf_decode_step_ms"][f"k{k}"] = h.get("decode_step_ms") if h.get("ok") else h.get("error")
+        hf_steps[f"k{k}"] = number_or_none(h, "decode_step_ms")
+        if hf_steps[f"k{k}"] is None:
+            hf_errors[f"k{k}"] = h.get("error", "the worker wrote no result; see its log")
+    f["hf_decode_step_ms"] = hf_steps if all(v is not None for v in hf_steps.values()) else None
+    f["hf_partial"] = hf_steps
+    if hf_errors:
+        f["hf_errors"] = hf_errors
     return f
 
 
@@ -231,13 +288,21 @@ def m02(ctx):
 # ------------------------------------------------------------------ m03, the power cap
 
 def smi_limits():
-    rows = common.parse_nvidia_smi_gpus(common.out(
-        ["nvidia-smi", "--query-gpu=name,driver_version,power.default_limit,power.min_limit,"
-         "power.max_limit", "--format=csv,noheader,nounits"]))
-    if not rows:
+    """(current, default, min, max) power limit in watts; None for any value the driver
+    prints as [N/A] or [Not Supported], as a machine without power control may."""
+    q = common.out(["nvidia-smi", "--query-gpu=power.limit,power.default_limit,power.min_limit,"
+                    "power.max_limit", "--format=csv,noheader,nounits"]).splitlines()
+    if not q:
         raise RuntimeError("nvidia-smi printed no GPU")
-    g = rows[0]
-    return float(g["power_default_w"]), float(g["power_min_w"]), float(g["power_max_w"])
+    vals = []
+    for v in q[0].split(","):
+        try:
+            vals.append(float(v.strip()))
+        except ValueError:
+            vals.append(None)
+    if len(vals) != 4:
+        raise RuntimeError(f"unexpected nvidia-smi power row: {q[0]!r}")
+    return tuple(vals)
 
 
 def cap_watts(caps, default, low, high):
@@ -250,11 +315,16 @@ def cap_watts(caps, default, low, high):
 
 
 def set_limit(ctx, watts):
+    """Set the limit, then read it back: a driver may exit 0 and leave the limit unchanged."""
     cmd = (["sudo", "-n"] if hasattr(os, "geteuid") and os.geteuid() != 0 else []) + \
         ["nvidia-smi", "-pl", f"{watts:g}"]
     p = ctx.sh(cmd, f"power limit {watts:g} W", check=False)
     if p is not None and p.returncode:
         raise RuntimeError(f"the driver refused {watts:g} W: {(p.stdout + p.stderr).strip()[-500:]}")
+    if p is not None:
+        now = smi_limits()[0]
+        if now is None or abs(now - watts) > 1:
+            raise RuntimeError(f"asked for {watts:g} W, the card reports a limit of {now} W")
 
 
 class Sampler(threading.Thread):
@@ -276,36 +346,50 @@ def m03(ctx):
     if ctx.dry:
         engine(ctx, SERVE_FLAGS, "powercap")
         for c in POWER_CAPS:
-            ctx.note(f"nvidia-smi -pl <{c}>", "power limit")
+            ctx.note(f"nvidia-smi -pl <{c}>, then read power.limit back", "power limit")
             steps(ctx, "<url>", f"at {c}")
-        ctx.note("nvidia-smi -pl <default>", "restore")
+        ctx.note("nvidia-smi -pl <the limit the card had before the run>", "restore")
         return None
-    default, low, high = smi_limits()
-    f = {"limits_w": {"default": default, "min": low, "max": high}, "caps": {}}
+    start, default, low, high = smi_limits()
+    f = {"limits_w": {"start": start, "default": default, "min": low, "max": high}, "caps": {}}
+    if None in (start, default, low, high):
+        f["caps"] = None
+        f["unsupported"] = "the driver prints no power limit on this machine, so no cap was set"
+        return f
     proc, url, cmd, logf, _ = engine(ctx, SERVE_FLAGS, "powercap")
     try:
         for w in cap_watts(POWER_CAPS, default, low, high):
-            set_limit(ctx, w)
-            time.sleep(2)
-            smp = Sampler()
-            smp.start()
+            key = f"{w:g}"
             try:
-                r = steps(ctx, url, f"{w:g} W")
-            finally:
-                smp.stop.set()
-                smp.join()
-            med = lambda key: common.med_spread([x[key] for x in smp.rows])[0]
-            f["caps"][f"{w:g}"] = {"ttft_s": r["ttft_s"], "decode_step_ms": r["decode_step_ms"],
-                                   "decode_step_spread_ms": r["decode_step_spread_ms"],
-                                   "ttft_spread_s": r["ttft_spread_s"], "sm_mhz_median": med("sm_mhz"),
-                                   "mem_mhz_median": med("mem_mhz"), "power_w_median": med("power_w"),
-                                   "samples": len(smp.rows)}
+                set_limit(ctx, w)
+                time.sleep(2)
+                smp = Sampler()
+                smp.start()
+                try:
+                    r = steps(ctx, url, f"{w:g} W")
+                finally:
+                    smp.stop.set()
+                    smp.join()
+            except Exception as e:          # keep the caps already measured
+                f["caps"][key] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+            med = lambda k: common.med_spread([x[k] for x in smp.rows])[0]
+            f["caps"][key] = {"ttft_s": r["ttft_s"], "decode_step_ms": r["decode_step_ms"],
+                              "decode_step_spread_ms": r["decode_step_spread_ms"],
+                              "ttft_spread_s": r["ttft_spread_s"], "sm_mhz_median": med("sm_mhz"),
+                              "mem_mhz_median": med("mem_mhz"), "power_w_median": med("power_w"),
+                              "limit_w_median": med("limit_w"), "samples": len(smp.rows)}
     finally:
         mini.stop_engine(proc, logf)
         try:
-            set_limit(ctx, default)
+            set_limit(ctx, start)
         except RuntimeError as e:
             f["restore_error"] = str(e)
+    measured = [v for v in f["caps"].values() if "error" not in v]
+    if len(measured) < 2:
+        f["caps_measured"] = None              # one cap compares nothing: mark the run incomplete
+    else:
+        f["caps_measured"] = len(measured)
     return f
 
 
@@ -319,7 +403,8 @@ def m04(ctx):
     return {"kind": "derived", "decode_step_ms": step, "usd_per_hour": usd,
             "tokens_per_second": round(1000 / step, 2),
             "output_tokens_per_dollar": round(common.tokens_per_dollar(step, usd)),
-            "inputs_from": "chapter 2's L4 run in examples/mini-session/baseline.json, and its price"}
+            "inputs_from": "chapter 2's L4 run, recorded in examples/mini-session/baseline.json on "
+                           "the main branch (commit 7fe31fa), and chapter 2's rental price"}
 
 
 # ------------------------------------------------------------------ m05, the AMD card
@@ -327,28 +412,35 @@ def m04(ctx):
 def m05(ctx):
     f = {}
     for arm, (flags, env) in AMD_ARMS.items():
-        started = engine(ctx, SERVE_FLAGS + flags, f"amd-{arm}", env)
-        if ctx.dry:
-            steps(ctx, "<url>", arm)
-            continue
-        proc, url, cmd, logf, log = started
         try:
-            r = steps(ctx, url, arm)
-        finally:
-            mini.stop_engine(proc, logf)
+            started = engine(ctx, SERVE_FLAGS + flags, f"amd-{arm}", env, clear_prefix="VLLM_ROCM_USE_AITER")
+            if ctx.dry:
+                steps(ctx, "<url>", arm)
+                continue
+            proc, url, cmd, logf, log = started
+            try:
+                r = steps(ctx, url, arm)
+            finally:
+                mini.stop_engine(proc, logf)
+        except Exception as e:              # keep the other arm's numbers
+            f[arm] = {"error": f"{type(e).__name__}: {e}", "env": env, "vllm_env": ctx.env_in_effect}
+            continue
         backend, cands, line = logparse.attention_backend(log.read_text(encoding="utf-8", errors="replace"))
         f[arm] = {"backend": backend, "candidates": cands, "log_line": line, "env": env,
+                  "vllm_env": ctx.env_in_effect,
                   "decode_step_ms": r["decode_step_ms"], "ttft_s": r["ttft_s"],
                   "decode_step_spread_ms": r["decode_step_spread_ms"], "ttft_spread_s": r["ttft_spread_s"]}
     if ctx.dry:
         return None
-    f["default_over_aiter_decode"] = round(f["default"]["decode_step_ms"] / f["aiter_fa"]["decode_step_ms"], 3)
+    a, b = f["default"].get("decode_step_ms"), f["aiter_fa"].get("decode_step_ms")
+    f["default_over_aiter_decode"] = round(a / b, 3) if a and b else None
     return f
 
 
 # ------------------------------------------------------------------ m06, SRAM chips by API
 
 def api_once(base, key, model, prompt):
+    import urllib.error
     import urllib.request
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
                        "max_completion_tokens": common.COMPLETION_TOKENS, "temperature": 0,
@@ -357,9 +449,12 @@ def api_once(base, key, model, prompt):
         "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     t0 = time.monotonic()
     lines = []
-    with urllib.request.urlopen(req, timeout=300) as r:
-        for raw in r:
-            lines.append((time.monotonic() - t0, raw))
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            for raw in r:
+                lines.append((time.monotonic() - t0, raw))
+    except urllib.error.HTTPError as e:        # keep the provider's reason, which names the field
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:1500]}") from None
     return logparse.chat_sse(lines)
 
 
@@ -382,16 +477,21 @@ def m06(ctx):
         if not key:
             f[name] = {"skipped": f"{key_var} is not set"}
             continue
-        if not model:
-            f[name] = {"error": f"set {model_var} to one of the models this key lists",
-                       "models": api_models(base, key)}
+        try:
+            if not model:
+                f[name] = {"error": f"set {model_var} to one of the models this key lists",
+                           "models": api_models(base, key)}
+                continue
+            api_once(base, key, model, prompt)
+            runs = [api_once(base, key, model, prompt) for _ in range(common.RUNS)]
+        except Exception as e:              # one provider's refusal never stops the other
+            f[name] = {"model": model, "error": f"{type(e).__name__}: {e}"}
             continue
-        api_once(base, key, model, prompt)
-        runs = [api_once(base, key, model, prompt) for _ in range(common.RUNS)]
         step, sp = common.med_spread([x["decode_step_ms"] for x in runs])
         ttft, tsp = common.med_spread([x["ttft_s"] for x in runs])
         f[name] = {"model": model, "decode_step_ms": step, "decode_step_spread_ms": sp,
                    "ttft_s": ttft, "ttft_spread_s": tsp, "per_run": runs,
+                   "reasoning_tokens_seen": any(x.get("reasoning_chunks") for x in runs),
                    "kind": "measured from outside: network included, hardware not named by the API"}
     return None if ctx.dry else f
 
@@ -403,8 +503,8 @@ MEASUREMENTS = [
     ("m01", m01, "The offload ablation: 0, 7 and 14 layers in host memory", "l4", 45,
      ["host_triad_gb_per_s", "h2d_gb_per_s", "llama_decode_step", "thread_verdict",
       "predicted_step_ms", "hf_decode_step_ms"]),
-    ("m03", m03, "The 2 phases under a power cap", "l4", 10,
-     ["limits_w", "caps"]),
+    ("m03", m03, "The 2 phases under a power cap", ("l4", "spark"), 10,
+     ["limits_w", "caps", "caps_measured"]),
     ("m02", m02, "The fixture on a DGX Spark", "spark", 15,
      ["decode_step_ms", "ttft_s", "share_of_273_gb_per_s", "prefill_tflops_implied"]),
     ("m05", m05, "The fixture on an AMD Instinct card, default and AITER attention", "amd", 25,
@@ -437,7 +537,8 @@ def run_one(mid, dry):
         payload["traceback"] = traceback.format_exc()[-6000:]
         ok = False
     payload["commands"] = ctx.commands
-    payload["run_log"] = common.run_log()
+    payload["run_log"] = common.run_log(extra={"vllm_env": {k: v for k, v in os.environ.items()
+                                                             if k.startswith("VLLM_")}})
     path = common.write_result(mid, payload)
     print(f"  {'ok' if ok else 'FAILED or incomplete (recorded in the file)'}: {path}")
     return 0 if ok else 1
@@ -454,9 +555,13 @@ def dry_checks():
     return problems
 
 
+def machines_of(m):
+    return m[3] if isinstance(m[3], tuple) else (m[3],)
+
+
 def ids_for(machine):
     want = {"l4": ("l4", "none")}.get(machine, (machine,))
-    return [m[0] for m in MEASUREMENTS if m[3] in want]
+    return [m[0] for m in MEASUREMENTS if set(machines_of(m)) & set(want)]
 
 
 def main():
