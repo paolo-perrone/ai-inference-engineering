@@ -182,6 +182,13 @@ def predicted_step_ms(k, gpu_gb_per_s, host_gb_per_s):
     return (gpu_gb / gpu_gb_per_s + host_gb / host_gb_per_s) * 1000
 
 
+def offload_step_ms(step_k0_ms, k, host_gb_per_s):
+    """The 2-term sum built on a measured all-GPU step: the GPU keeps its share of that step,
+    and the host's k layers cost their bytes over the host bandwidth."""
+    host_gb = k * BOOK["layer_gb"]
+    return step_k0_ms * (1 - host_gb / BOOK["decode_bytes_gb"]) + host_gb / host_gb_per_s * 1000
+
+
 def thread_verdict(step_2t_ms, step_4t_ms, tolerance=0.05):
     """'holds' when 4 threads leave the step within `tolerance` of the 2-thread step.
 

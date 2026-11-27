@@ -54,10 +54,13 @@ same rented L4 session as the other chapters. m02, m05 and m06 run on their own 
   `convert_hf_to_gguf.py --outtype bf16`, both at the tag, and refuses a clone at another tag.
   The converter's requirements pin their own torch and transformers, so they install into a venv
   under `results/raw/` and never into the interpreter the measurements use.
-- **The thread verdict.** If the 7-layer step at 4 threads stays within 5 percent of the step at
-  2 threads, the verdict is `holds`: the CPU's layers wait on memory, and the chapter's 2-term sum
-  stands. Otherwise `shortens`: the CPU's arithmetic sets the second term. The 5 percent is this
-  folder's choice; the ratio is recorded beside it.
+- **The thread verdict and the prediction check.** The verdict compares the 7-layer step at 2 and 4
+  threads (`holds` within 5 percent, else `shortens`). On some servers host bandwidth itself rises with
+  threads, so the verdict alone cannot separate memory from compute. The prediction check settles it:
+  for every split and thread count it predicts the step from the all-GPU step plus the host's layers
+  over the host bandwidth measured at that thread count, and records measured over predicted.
+  `CH4_REUSE_RAW=1 python run.py m01` rebuilds the fields from a finished run's files with no GPU.
+
 - **accelerate 1.16.0.** A layer the device map sends to the CPU is copied to the GPU before
   every forward pass (`big_modeling.py`, lines 396 to 401), so the transformers arm times the
   PCIe link. It runs greedy with Qwen's repetition penalty of 1.05 turned off, as vLLM's

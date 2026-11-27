@@ -190,7 +190,63 @@ def number_or_none(worker_result, key):
     return v if (worker_result or {}).get("ok") and isinstance(v, (int, float)) else None
 
 
+def m01_fields(raw):
+    """m01's fields from the worker files in `raw`, so a finished run can be read again
+    without a GPU (`CH4_REUSE_RAW=1 python run.py m01`)."""
+    f = {}
+    hbw = common.read_json(raw / "hostbw.json") or {}
+    ok_bw = bool(hbw.get("ok"))
+    triad = {t["threads"]: t["best_gb_per_s"] for t in hbw.get("triad", [])} if ok_bw else {}
+    f["host_triad_gb_per_s"] = triad or None
+    f["h2d_gb_per_s"] = ({("pinned" if h["pinned"] else "pageable"): h["median_gb_per_s"]
+                          for h in hbw.get("h2d", [])} or None) if ok_bw else None
+    if not ok_bw:
+        f["hostbw_error"] = hbw.get("error", "hostbw.py wrote no result; see hostbw.log")
+    rows = logparse.llama_bench((raw / "llama-bench.json").read_text(encoding="utf-8"))
+    f["llama_build"] = {k: rows[0].get(k) for k in ("build_commit", "build_number", "cpu_info",
+                                                    "gpu_info", "backends")}
+    step = {}
+    for r in rows:
+        k = common.N_LAYERS + 1 - r["n_gpu_layers"]
+        med, spread = logparse.decode_step_ms(r)
+        step[f"k{k}_t{r['n_threads']}"] = {"ms": med, "spread_ms": spread}
+    f["llama_decode_step"] = step
+    f["thread_verdict"], f["thread_ratio_4t_over_2t"] = common.thread_verdict(
+        step["k7_t2"]["ms"], step["k7_t4"]["ms"])
+    # The 2-term sum at each thread count, with the host bandwidth measured at that count
+    # (Paolo, 2026-11-27): on some servers host bandwidth rises with threads.
+    check = {}
+    for t_ in THREADS:
+        host, base = triad.get(t_), step.get(f"k0_t{t_}")
+        if not host or not base:
+            continue
+        for k in CPU_LAYER_SPLITS:
+            got = step.get(f"k{k}_t{t_}")
+            pred = common.offload_step_ms(base["ms"], k, host)
+            check[f"k{k}_t{t_}"] = {"predicted_ms": round(pred, 1),
+                                   "measured_ms": got["ms"] if got else None,
+                                   "measured_over_predicted": round(got["ms"] / pred, 3) if got else None,
+                                   "host_gb_per_s": host}
+    f["predicted_step_ms"] = check or None
+    f["prediction_worst_error"] = (round(max(abs(v["measured_over_predicted"] - 1)
+                                             for v in check.values()
+                                             if v["measured_over_predicted"]), 3) if check else None)
+    hf_steps, hf_errors = {}, {}
+    for k in CPU_LAYER_SPLITS:
+        h = common.read_json(raw / f"hf-k{k}.json") or {}
+        hf_steps[f"k{k}"] = number_or_none(h, "decode_step_ms")
+        if hf_steps[f"k{k}"] is None:
+            hf_errors[f"k{k}"] = h.get("error", "the worker wrote no result; see its log")
+    f["hf_decode_step_ms"] = hf_steps if all(v is not None for v in hf_steps.values()) else None
+    f["hf_partial"] = hf_steps
+    if hf_errors:
+        f["hf_errors"] = hf_errors
+    return f
+
+
 def m01(ctx):
+    if os.environ.get("CH4_REUSE_RAW") and not ctx.dry:
+        return m01_fields(common.RAW)
     f = {}
     hb = common.RAW / "hostbw.json"
     if not ctx.dry:
@@ -219,45 +275,7 @@ def m01(ctx):
                log=common.RAW / f"hf-k{k}.log", check=False)
     if ctx.dry:
         return None
-    hbw = common.read_json(hb) or {}
-    ok_bw = bool(hbw.get("ok"))
-    triad = {t["threads"]: t["best_gb_per_s"] for t in hbw.get("triad", [])} if ok_bw else {}
-    f["host_triad_gb_per_s"] = triad or None
-    f["h2d_gb_per_s"] = ({("pinned" if h["pinned"] else "pageable"): h["median_gb_per_s"]
-                          for h in hbw.get("h2d", [])} or None) if ok_bw else None
-    if not ok_bw:
-        f["hostbw_error"] = hbw.get("error", "hostbw.py wrote no result; see hostbw.log")
-    rows = logparse.llama_bench(out.read_text(encoding="utf-8"))
-    f["llama_build"] = {k: rows[0].get(k) for k in ("build_commit", "build_number", "cpu_info",
-                                                    "gpu_info", "backends")}
-    step = {}
-    for r in rows:
-        k = common.N_LAYERS + 1 - r["n_gpu_layers"]
-        med, spread = logparse.decode_step_ms(r)
-        step[f"k{k}_t{r['n_threads']}"] = {"ms": med, "spread_ms": spread}
-    f["llama_decode_step"] = step
-    s2, s4 = step["k7_t2"]["ms"], step["k7_t4"]["ms"]
-    f["thread_verdict"], f["thread_ratio_4t_over_2t"] = common.thread_verdict(s2, s4)
-    t_used = 4 if f["thread_verdict"] == "shortens" else 2
-    host = triad.get(t_used)
-    if host:
-        f["predicted_step_ms"] = {
-            f"k{k}": {"book_gpu_bw": round(common.predicted_step_ms(k, common.BOOK["l4_hbm_gb_per_s"], host), 1),
-                      "measured_k0": round(step[f"k0_t{t_used}"]["ms"] * (1 - k * common.BOOK["layer_gb"] / common.BOOK["decode_bytes_gb"])
-                                           + k * common.BOOK["layer_gb"] / host * 1000, 1)}
-            for k in CPU_LAYER_SPLITS}
-        f["predicted_with_host_gb_per_s"] = host
-    hf_steps, hf_errors = {}, {}
-    for k in CPU_LAYER_SPLITS:
-        h = common.read_json(common.RAW / f"hf-k{k}.json") or {}
-        hf_steps[f"k{k}"] = number_or_none(h, "decode_step_ms")
-        if hf_steps[f"k{k}"] is None:
-            hf_errors[f"k{k}"] = h.get("error", "the worker wrote no result; see its log")
-    f["hf_decode_step_ms"] = hf_steps if all(v is not None for v in hf_steps.values()) else None
-    f["hf_partial"] = hf_steps
-    if hf_errors:
-        f["hf_errors"] = hf_errors
-    return f
+    return m01_fields(common.RAW)
 
 
 # ------------------------------------------------------------------ m02, the second machine

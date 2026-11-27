@@ -69,6 +69,11 @@ class Arithmetic(unittest.TestCase):
         self.assertAlmostEqual(common.predicted_step_ms(7, 300, 15), 255, delta=5)
         self.assertAlmostEqual(common.predicted_step_ms(14, 300, 15), 464, delta=8)
 
+    def test_offload_step_matches_hand_arithmetic(self):
+        # 55.4 ms all-GPU step, 7 layers (3.25 GB) at 56.3 GB/s: 42.6 + 57.7 = about 100 ms
+        self.assertAlmostEqual(common.offload_step_ms(55.4, 7, 56.3), 100.4, delta=0.5)
+        self.assertEqual(common.offload_step_ms(55.4, 0, 56.3), 55.4)
+
     def test_thread_verdict(self):
         self.assertEqual(common.thread_verdict(250, 245)[0], "holds")
         self.assertEqual(common.thread_verdict(250, 200)[0], "shortens")
@@ -162,6 +167,8 @@ class FailurePaths(unittest.TestCase):
                     um.patch.object(run.subprocess, "run", lambda *a, **k: fake_bench):
                 got = run.m01(run.Ctx(False))
         self.assertIsNone(got["hf_decode_step_ms"])
+        self.assertIn("k7_t2", got["predicted_step_ms"])
+        self.assertIsNotNone(got["prediction_worst_error"])
         self.assertEqual(got["hf_errors"]["k7"], "boom")
         self.assertEqual(got["thread_verdict"], "holds")
 
