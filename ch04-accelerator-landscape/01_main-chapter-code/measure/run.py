@@ -117,6 +117,22 @@ def engine(ctx, flags, name, env_extra=None, clear_prefix=None):
     return proc, url, cmd, logf, log
 
 
+LONG_PROMPT_TOKENS = 32000   # report 5 saw the AMD kernel gap only at long context; Qwen2.5-7B
+                             # stops at 32,768 tokens, so 32,000 in and 180 out fit
+
+
+def long_steps(ctx, url, what):
+    """The same timing as steps(), on a prompt of exactly LONG_PROMPT_TOKENS token IDs."""
+    if ctx.dry:
+        ctx.note(f"POST /v1/completions x 1 warm-up + {common.RUNS} timed, a {LONG_PROMPT_TOKENS}-token "
+                 f"prompt as token IDs, max_tokens={common.COMPLETION_TOKENS}", what)
+        return None
+    ids = common.padded_ids(LONG_PROMPT_TOKENS)
+    mini.one_timed_request(url, common.MODEL, ids)
+    timed = [mini.one_timed_request(url, common.MODEL, ids) for _ in range(common.RUNS)]
+    return {"per_run": timed, **mini.summarize(timed)}
+
+
 def steps(ctx, url, what):
     if ctx.dry:
         ctx.note(f"POST /v1/completions x 1 warm-up + {common.RUNS} timed, mini-session prompt, "
@@ -434,10 +450,15 @@ def m05(ctx):
             started = engine(ctx, SERVE_FLAGS + flags, f"amd-{arm}", env, clear_prefix="VLLM_ROCM_USE_AITER")
             if ctx.dry:
                 steps(ctx, "<url>", arm)
+                long_steps(ctx, "<url>", arm)
                 continue
             proc, url, cmd, logf, log = started
             try:
                 r = steps(ctx, url, arm)
+                try:
+                    rl = long_steps(ctx, url, f"{arm}, long prompt")
+                except Exception as e:      # keep the short prompt's numbers
+                    rl = {"error": f"{type(e).__name__}: {e}"}
             finally:
                 mini.stop_engine(proc, logf)
         except Exception as e:              # keep the other arm's numbers
@@ -447,11 +468,18 @@ def m05(ctx):
         f[arm] = {"backend": backend, "candidates": cands, "log_line": line, "env": env,
                   "vllm_env": ctx.env_in_effect,
                   "decode_step_ms": r["decode_step_ms"], "ttft_s": r["ttft_s"],
-                  "decode_step_spread_ms": r["decode_step_spread_ms"], "ttft_spread_s": r["ttft_spread_s"]}
+                  "decode_step_spread_ms": r["decode_step_spread_ms"], "ttft_spread_s": r["ttft_spread_s"],
+                  "long_prompt_tokens": LONG_PROMPT_TOKENS,
+                  "long_decode_step_ms": rl.get("decode_step_ms"), "long_ttft_s": rl.get("ttft_s"),
+                  "long_decode_step_spread_ms": rl.get("decode_step_spread_ms"),
+                  "long_engine_prompt_tokens": (rl.get("per_run") or [{}])[0].get("engine_prompt_tokens"),
+                  "long_error": rl.get("error")}
     if ctx.dry:
         return None
     a, b = f["default"].get("decode_step_ms"), f["aiter_fa"].get("decode_step_ms")
     f["default_over_aiter_decode"] = round(a / b, 3) if a and b else None
+    a, b = f["default"].get("long_decode_step_ms"), f["aiter_fa"].get("long_decode_step_ms")
+    f["default_over_aiter_decode_long"] = round(a / b, 3) if a and b else None
     return f
 
 
@@ -526,7 +554,7 @@ MEASUREMENTS = [
     ("m02", m02, "The fixture on a DGX Spark", "spark", 15,
      ["decode_step_ms", "ttft_s", "share_of_273_gb_per_s", "prefill_tflops_implied"]),
     ("m05", m05, "The fixture on an AMD Instinct card, default and AITER attention", "amd", 25,
-     ["default", "aiter_fa", "default_over_aiter_decode"]),
+     ["default", "aiter_fa", "default_over_aiter_decode", "default_over_aiter_decode_long"]),
     ("m06", m06, "One answer timed from Groq and Cerebras", "api", 2, []),
 ]
 BY_ID = {m[0]: m for m in MEASUREMENTS}

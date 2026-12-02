@@ -207,3 +207,19 @@ def tokens_per_dollar(decode_step_ms, usd_per_hour):
 def mini_prompt_text():
     """The mini-session's first-turn prompt, assembled by chapter 2's harness."""
     return mini.build_prompt()
+
+
+def padded_ids(length):
+    """Token IDs of exactly `length`: the mini-session prompt extended with more of the same
+    repository text, so a long prompt stays realistic code (chapter 3's method)."""
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    base = tok(mini_prompt_text(), add_special_tokens=False)["input_ids"]
+    if length <= len(base):
+        return base[:length]
+    filler = tok("\n" + "".join(p.read_text(encoding="utf-8") for p in mini.repo_files()),
+                 add_special_tokens=False)["input_ids"]
+    ids = list(base)
+    while len(ids) < length:
+        ids.extend(filler)
+    return ids[:length]
