@@ -36,6 +36,17 @@ import logparse  # noqa: E402
 
 mini = common.mini
 SERVE_FLAGS = ["--dtype", common.DTYPE, "--generation-config", "vllm"]   # chapter 2's command
+# A unified-memory machine (the DGX Spark, an Arm host) shares one pool with its operating system,
+# and vLLM 0.30.0 claims gpu_memory_utilization 0.92 of all of it by default (config/cache.py,
+# line 103). kv_cache_memory_bytes overrides that fraction (line 234), so the Spark runs size the
+# KV cache in bytes: 8 GiB, far above what one 1,457-token request needs.
+UNIFIED_KV_BYTES = 8 * 1024 ** 3
+
+
+def unified_memory_flags():
+    import platform
+    return (["--kv-cache-memory-bytes", str(UNIFIED_KV_BYTES)]
+            if platform.machine() in ("aarch64", "arm64") else [])
 CPU_LAYER_SPLITS = [0, 7, 14]
 THREADS = [2, 4]
 BENCH_DEPTH = 1457           # decode after the mini-session's prompt, chapter 2's estimate
@@ -302,7 +313,7 @@ def m02(ctx):
                   "--serve-args=--generation-config vllm"], "chapter 2's command, graphs off then on")
         return None
     try:
-        r = mini.graphs_pair(common.MODEL, common.RUNS, extra=["--generation-config", "vllm"])
+        r = mini.graphs_pair(common.MODEL, common.RUNS, extra=["--generation-config", "vllm"] + unified_memory_flags())
     except SystemExit as e:
         raise RuntimeError(str(e)) from None
     on = r["settings"]["graphs_on"]
@@ -390,7 +401,7 @@ def m03(ctx):
         f["caps"] = None
         f["unsupported"] = "the driver prints no power limit on this machine, so no cap was set"
         return f
-    proc, url, cmd, logf, _ = engine(ctx, SERVE_FLAGS, "powercap")
+    proc, url, cmd, logf, _ = engine(ctx, SERVE_FLAGS + unified_memory_flags(), "powercap")
     try:
         for w in cap_watts(POWER_CAPS, default, low, high):
             key = f"{w:g}"

@@ -203,6 +203,15 @@ class FailurePaths(unittest.TestCase):
             self.assertEqual(env[k], "0")
 
 
+class UnifiedMemory(unittest.TestCase):
+    def test_kv_bytes_only_on_arm(self):
+        import platform, unittest.mock as um
+        with um.patch.object(platform, "machine", lambda: "aarch64"):
+            self.assertEqual(run.unified_memory_flags(), ["--kv-cache-memory-bytes", str(8 * 1024 ** 3)])
+        with um.patch.object(platform, "machine", lambda: "x86_64"):
+            self.assertEqual(run.unified_memory_flags(), [])
+
+
 class Smi(unittest.TestCase):
     def test_sample(self):
         self.assertEqual(logparse.smi_sample("2040, 6251, 71.52, 72.00\n"),
