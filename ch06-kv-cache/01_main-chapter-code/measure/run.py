@@ -35,9 +35,17 @@ MAX_SESSIONS = 16                      # m10's cap; the draft's arithmetic says 
 OFFLOAD_POOL_BYTES = int(1.5 * 32_768 * BYTES_PER_TOKEN_BF16)  # holds one 32k agent, not two
 PASS_LINE = 95.0                       # percent recovery, the line section 6.6 quotes
 DETAILS = ["--enable-prompt-tokens-details"]
+# Chapter 5's FP8 weights: the same checkpoint quantized online at load, the form chapter 5's
+# own runs served (its results/m04.json, 2026-12-02). "fp8_per_tensor" is one of vLLM
+# v0.30.0's online shorthands (vllm/model_executor/layers/quantization/__init__.py).
+FP8_WEIGHTS = ["--quantization", "fp8_per_tensor"]
+# The cache types section 6.6 compares. "fp8_per_token_head" computes one scale per token and
+# KV head as each entry is written (vllm/v1/attention/ops/triton_reshape_and_cache_flash.py,
+# _reshape_cache_per_token_head); in v0.30.0 only TRITON_ATTN lists it among its cache types.
+CACHE_DTYPES = ("bf16", "fp8", "fp8_per_token_head")
 
 ORDER = ["m01", "m14", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09",
-         "m10", "m11", "m12", "m13"]
+         "m10", "m11", "m12", "m13", "m15", "m16", "m17"]
 
 TITLES = {
     "m01": "usable device memory and the run environment",
@@ -54,6 +62,9 @@ TITLES = {
     "m12": "TPOT, bf16 and fp8 cache, at 32k and at the longest length bf16 starts at",
     "m13": "retrieval recovery at 32k, 64k and 131,072, fp8 and bf16",
     "m14": "prompt and completion tokens per turn, from baseline.json",
+    "m15": "the 131,072 start with chapter 5's FP8 weights: bf16, fp8 and per-token-head caches",
+    "m16": "retrieval recovery at 32k, 64k and 131,072 with FP8 weights: per-token-head, bf16",
+    "m17": "sessions running over one shared 120k prefix, FP8 weights with the bf16 cache",
 }
 
 # Planning estimates, not measurements: about 3 minutes per engine start (weights from
@@ -61,18 +72,28 @@ TITLES = {
 # (32k about 12 s, 131,072 about 85 s, by section 6.5's arithmetic), decode near 50 ms a
 # token. The first start of a session adds the 15 GB download.
 GPU_MINUTES = {"m01": 0.5, "m14": 0, "m02": 6, "m03": 3, "m04": 3, "m05": 9, "m06": 0,
-               "m07": 7, "m08": 0, "m09": 14, "m10": 15, "m11": 19, "m12": 27, "m13": 40}
+               "m07": 7, "m08": 0, "m09": 14, "m10": 15, "m11": 19, "m12": 27, "m13": 40,
+               "m15": 9, "m16": 80, "m17": 15}
+# m16 from the 2026-10-30 m13 rerun with --skip-layers 27: two fp8 groups (32k, then 64k
+# and 131,072, 20 trials each) took 01:43 to 03:06 UTC, about 40 minutes a group.
 
 
 # ------------------------------------------------------------------ engine configurations
 
-def cfg(dtype, max_len, yarn_form="v030", extra=()):
-    """The draft's rule: YaRN only above the model's own 32,768 positions."""
+def cfg(dtype, max_len, yarn_form="v030", extra=(), weights="bf16"):
+    """The draft's rule: YaRN only above the model's own 32,768 positions.
+
+    dtype is the cache type (CACHE_DTYPES); weights is "bf16" or "fp8", chapter 5's FP8.
+    """
+    if dtype not in CACHE_DTYPES or weights not in ("bf16", "fp8"):
+        raise ValueError(f"cache {dtype!r}, weights {weights!r}")
     flags = GREEDY + ["--max-model-len", str(max_len)]
     if max_len > 32_768:
         flags += yarn(yarn_form)
-    if dtype == "fp8":
-        flags += ["--kv-cache-dtype", "fp8"]
+    if weights == "fp8":
+        flags += FP8_WEIGHTS
+    if dtype != "bf16":
+        flags += ["--kv-cache-dtype", dtype]
     return flags + list(extra)
 
 
@@ -86,6 +107,10 @@ def startups(a):
         "fp8-4096": cfg("fp8", 4_096),
         "fp8-32768": cfg("fp8", 32_768),
         "fp8-131072": cfg("fp8", 131_072, a.yarn_form),
+        "fp8w-bf16-131072": cfg("bf16", 131_072, a.yarn_form, weights="fp8"),
+        "fp8w-fp8-131072": cfg("fp8", 131_072, a.yarn_form, weights="fp8"),
+        "fp8w-fp8_per_token_head-131072": cfg("fp8_per_token_head", 131_072, a.yarn_form,
+                                              weights="fp8"),
     }
 
 
@@ -101,6 +126,7 @@ def all_flag_sets(a):
     sets += [cfg(d, n, a.yarn_form, ["--kv-cache-dtype-skip-layers", "27"])
              for d in ("bf16", "fp8") for n in (32_768, 65_536, 131_072)]
     sets += [cfg("fp8", 131_072, a.yarn_form, DETAILS)]
+    sets += [g["flags"] for g in m16_groups(a)] + [m17_flags(a)]
     return sets
 
 
@@ -412,9 +438,21 @@ def m09(a, log):
 
 def m10(a, log):
     """Add sessions over one cached 120,000-token prefix until the scheduler stops admitting."""
+    return _shared_prefix(a, log, cfg("fp8", 131_072, a.yarn_form, DETAILS), "m10-shared-prefix")
+
+
+def m17_flags(a):
+    return cfg("bf16", 131_072, a.yarn_form, DETAILS, weights="fp8")
+
+
+def m17(a, log):
+    """m10 on the configuration section 6.6 serves: chapter 5's FP8 weights, the bf16 cache."""
+    return _shared_prefix(a, log, m17_flags(a), "m17-shared-prefix")
+
+
+def _shared_prefix(a, log, flags, name):
     tok, root = tok_and_root(a)
     max_new = 131_072 - SHARED_PREFIX - SESSION_TAIL - 72     # 3,000 decoded per session
-    flags = cfg("fp8", 131_072, a.yarn_form, DETAILS)
     if root is not None:
         sessions = prompts.shared_prefix_sessions(tok, root, SHARED_PREFIX, SESSION_TAIL,
                                                   MAX_SESSIONS)
@@ -425,7 +463,7 @@ def m10(a, log):
         show(flags)
         return {}
     samples, errors = [], []
-    with engine.serving(flags, "m10-shared-prefix", log) as (url, _):
+    with engine.serving(flags, name, log) as (url, _):
         engine.completion(url, sessions[0], max_tokens=1)          # cache the shared prefix
 
         def go(ids):
@@ -584,12 +622,24 @@ def m13(a, log):
            "longest_bf16_len": lb, "longest_bf16_len_source": lb_src, "recovery": {},
            "corpus": {"root": str(root),
                       "fingerprint": prompts.fingerprint(root, ["model_executor"])}}
-    for d, n, lens, ex in groups:
-        key = d + ("_skip_layers" if ex else "")
-        flags = cfg(d, n, a.yarn_form, ex)
+    _recovery(a, log, tok, root, "m13",
+              [{"key": d + ("_skip_layers" if ex else ""), "max_len": n, "lengths": lens,
+                "flags": cfg(d, n, a.yarn_form, ex)} for d, n, lens, ex in groups],
+              out["recovery"])
+    bf = out["recovery"].setdefault("bf16", {})
+    if not (lb and lb >= 65_536):
+        bf.setdefault("65536", {"skipped": f"bf16's longest length is {lb}"})
+    bf.setdefault("131072", {"skipped": "bf16 does not start at 131,072 (m02)"})
+    return out
+
+
+def _recovery(a, log, tok, root, sub, groups, into):
+    """Serve each group's flags once and run a.trials needles at each of its lengths."""
+    for g in groups:
+        key, n, flags = g["key"], g["max_len"], g["flags"]
         try:
-            with engine.serving(flags, f"m13-{key}-{n}", log) as (url, _):
-                for L in lens:
+            with engine.serving(flags, f"{sub}-{key}-{n}", log) as (url, _):
+                for L in g["lengths"]:
                     rows = []
                     for t in prompts.needle_trials(tok, root, L, a.trials):
                         r = engine.completion(url, t["prompt"], ignore_eos=False,
@@ -598,16 +648,62 @@ def m13(a, log):
                                      "answer": r["text"][:80],
                                      "found": prompts.recovered(r["text"], t["value"])})
                     pct = round(100 * sum(r["found"] for r in rows) / len(rows), 1)
-                    out["recovery"].setdefault(key, {})[str(L)] = {
+                    into.setdefault(key, {})[str(L)] = {
                         "percent": pct, "passes": pct >= PASS_LINE, "server_flags": flags,
                         "trials": rows}
         except engine.StartFailed as e:
-            for L in lens:
-                out["recovery"].setdefault(key, {})[str(L)] = {"did_not_start": str(e)}
-    bf = out["recovery"].setdefault("bf16", {})
-    if not (lb and lb >= 65_536):
-        bf.setdefault("65536", {"skipped": f"bf16's longest length is {lb}"})
-    bf.setdefault("131072", {"skipped": "bf16 does not start at 131,072 (m02)"})
+            for L in g["lengths"]:
+                into.setdefault(key, {})[str(L)] = {"did_not_start": str(e)}
+    return into
+
+
+def m15(a, log):
+    """Pool, concurrency and attention backend for the 131,072 start on chapter 5's FP8
+    weights, with the bf16 cache (the fix section 6.6 teaches), the fp8 cache and the
+    per-token-head fp8 cache."""
+    names = ["fp8w-bf16-131072", "fp8w-fp8-131072", "fp8w-fp8_per_token_head-131072"]
+    out = _concurrency(a, log, names)
+    if a.dry_run:
+        return out
+    for name in names:
+        s = start_once(a, log, name)
+        if s is not None and name.replace("-", "_") in out:
+            out[name.replace("-", "_")]["backend"] = (s.get("parsed") or {}).get("backend")
+    return out
+
+
+def m16_groups(a):
+    """The per-token-head probe first, so a cut session still answers the open question,
+    then the bf16 cache on the same weights, the fix's own check."""
+    groups = []
+    for dtype in ("fp8_per_token_head", "bf16"):
+        groups += [{"key": f"fp8w_{dtype}", "max_len": 32_768, "lengths": (32_768,),
+                    "flags": cfg(dtype, 32_768, a.yarn_form, weights="fp8")},
+                   {"key": f"fp8w_{dtype}", "max_len": 131_072, "lengths": (65_536, 131_072),
+                    "flags": cfg(dtype, 131_072, a.yarn_form, weights="fp8")}]
+    return groups
+
+
+def m16(a, log):
+    """m13's needles on chapter 5's FP8 weights: the per-token-head fp8 cache, then bf16."""
+    tok, root = tok_and_root(a)
+    groups = m16_groups(a)
+    if root is not None:
+        for L in (32_768, 65_536, 131_072):
+            t = prompts.needle_trials(tok, root, L, a.trials)
+            describe_prompt(f"needle at {L:,} ({len(t)} trials)", t[0]["prompt"], L, tok,
+                            prompts.NEEDLE_ANSWER_TOKENS)
+    if a.dry_run or root is None:
+        for g in groups:
+            show(g["flags"])
+            print(f"    lengths {', '.join(f'{x:,}' for x in g['lengths'])}")
+        print(f"  {a.trials} trials per length; m13's needles, prompts and pass line")
+        return {}
+    out = {"trials_per_length": a.trials, "pass_line_percent": PASS_LINE, "recovery": {},
+           "weights": "chapter 5's FP8 (" + " ".join(FP8_WEIGHTS) + ")",
+           "corpus": {"root": str(root),
+                      "fingerprint": prompts.fingerprint(root, ["model_executor"])}}
+    _recovery(a, log, tok, root, "m16", groups, out["recovery"])
     return out
 
 

@@ -78,7 +78,10 @@ log's timestamps after the first run.
 | m11 | agent A's turn two with agent B, offloading off then on | 2 | 19 |
 | m12 | TPOT, bf16 and fp8, at 32k and bf16's longest length | 4 | 27 |
 | m13 | retrieval recovery, 20 needles per length | 4 | 40 |
-| | **total** | | **143.5** |
+| m15 | the 131,072 start on chapter 5's FP8 weights: bf16, fp8 and per-token-head caches | 3 | 9 |
+| m16 | retrieval on FP8 weights: per-token-head fp8 cache first, then bf16 | 4 | 80 |
+| m17 | sessions over one shared 120k prefix, FP8 weights with the bf16 cache | 1 | 15 |
+| | **total** | | **247.5** |
 
 ## Inputs this folder had to define
 
@@ -108,6 +111,17 @@ The draft and the writing plan leave these open. Each is a constant in `run.py` 
 - **The skip-layers rerun.** `--skip-layers 27` reruns fp8 with `--kv-cache-dtype-skip-layers`;
   the draft says "the outlier layers" without naming them, and layer 27 is the one its
   reproduction names.
+
+## The runs added on 2026-12-05
+
+The fp8 cache broke the model's answers on the L4 (m13 here, 0 percent at every length;
+chapter 5's diagnostics, from 7,317 tokens). Section 6.6 now fixes the 128k start with
+chapter 5's FP8 weights and the cache in bf16, and shows the fp8 cache failing. m15 to m17
+measure that configuration, and m16 probes the one fp8 cache vLLM 0.30.0 offers with finer
+scales, `--kv-cache-dtype fp8_per_token_head`: one scale per token and KV head, computed as
+each entry is written. On the L4 only TRITON_ATTN lists that cache type, so m15 records the
+backend line. FP8 weights are `--quantization fp8_per_tensor`, the form chapter 5 served.
+Run m16 before m17 when the session is short: its per-token-head groups come first.
 
 ## The 128k command
 

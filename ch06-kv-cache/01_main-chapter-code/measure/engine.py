@@ -35,7 +35,7 @@ FLAGS_V030 = {
     "--host", "--port", "--max-model-len", "--hf-overrides", "--generation-config",
     "--no-enable-prefix-caching", "--kv-cache-dtype", "--kv-cache-dtype-skip-layers",
     "--kv-offloading-size", "--kv-offloading-backend", "--kv-cache-memory-bytes",
-    "--enable-prompt-tokens-details",
+    "--enable-prompt-tokens-details", "--quantization",
 }
 
 GREEDY = ["--generation-config", "vllm"]
