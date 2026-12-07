@@ -1,0 +1,125 @@
+{
+  "name": "fp8w-fp8-131072",
+  "flags": [
+    "--generation-config",
+    "vllm",
+    "--max-model-len",
+    "131072",
+    "--hf-overrides",
+    "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+    "--quantization",
+    "fp8_per_tensor",
+    "--kv-cache-dtype",
+    "fp8"
+  ],
+  "started_utc": "2026-12-07T13:43:24Z",
+  "cache_config_info": {
+    "_block_size_resolved": "True",
+    "block_size": "16",
+    "cache_dtype": "fp8",
+    "enable_mamba_fine_grained_prefix_cache": "False",
+    "enable_prefix_caching": "True",
+    "engine": "0",
+    "gpu_memory_utilization": "0.92",
+    "is_attention_free": "False",
+    "kv_cache_dtype_skip_layers": "[]",
+    "kv_cache_layout": "None",
+    "kv_cache_max_concurrency": "2.83056640625",
+    "kv_cache_memory_bytes": "None",
+    "kv_cache_size_tokens": "371008",
+    "kv_offloading_backend": "native",
+    "kv_offloading_size": "None",
+    "kv_sharing_fast_prefill": "False",
+    "mamba_block_size": "None",
+    "mamba_cache_dtype": "auto",
+    "mamba_cache_mode": "none",
+    "mamba_page_size_padded": "None",
+    "mamba_ssm_cache_dtype": "auto",
+    "num_cpu_blocks": "None",
+    "num_gpu_blocks": "23188",
+    "num_gpu_blocks_override": "None",
+    "prefix_cache_retention_interval": "0",
+    "prefix_caching_hash_algo": "sha256",
+    "prefix_match_unit": "None",
+    "replayssm_buffer_len": "16",
+    "skip_page_size_padded": "None",
+    "sliding_window": "None",
+    "use_kda_recoverssm": "False",
+    "use_replayssm": "False",
+    "user_specified_block_size": "False",
+    "user_specified_mamba_block_size": "False"
+  },
+  "server_version": "0.30.0",
+  "started": true,
+  "parsed": {
+    "refusal": null,
+    "max_len_rejection": null,
+    "available_kv_cache_gib": 9.91,
+    "capacity": {
+      "device": "GPU",
+      "kv_cache_size_tokens": 371008,
+      "max_model_len": 131072,
+      "max_concurrency": 2.83,
+      "line": "GPU KV cache size: 371,008 tokens, Maximum concurrency for 131,072 tokens per request: 2.83x"
+    },
+    "model_loading": {
+      "weights_gib": 8.2,
+      "seconds": 9.480612
+    },
+    "cudagraph_estimate_gib": null,
+    "cudagraph_capture": {
+      "seconds": 7.0,
+      "gib": 0.55
+    },
+    "memory_summary": {
+      "free_on_startup_gib": 21.84,
+      "total_gib": 22.03,
+      "gpu_memory_utilization": 0.92,
+      "requested_gib": 20.27,
+      "consumed_weights_plus_non_torch_gib": 8.58,
+      "peak_activation_gib": 1.78,
+      "cudagraph_actual_gib": 0.55,
+      "kv_cache_in_use_gib": 9.91
+    },
+    "profile_debug": {
+      "seconds": 45.74,
+      "non_kv_cache_gib": 9.63,
+      "torch_peak_increase_gib": 1.05,
+      "total_consumed_gib": 8.58,
+      "weights_gib": 8.2
+    },
+    "backend": {
+      "backend": "FLASHINFER",
+      "line": "Using FLASHINFER attention backend out of potential backends: ['FLASHINFER', 'TRITON_ATTN'].",
+      "candidates": [
+        "FLASHINFER",
+        "TRITON_ATTN"
+      ],
+      "invalid_reasons": "{FLASH_ATTN: [kv_cache_dtype not supported, FP8 KV cache requires FA3 on SM90 or FA4 on SM100], FLEX_ATTENTION: [kv_cache_dtype not supported], TURBOQUANT: [kv_cache_dtype not supported]}"
+    },
+    "first_error_line": null
+  },
+  "log": "results/logs/fp8w-fp8-131072.log",
+  "command": [
+    "/usr/local/bin/vllm",
+    "serve",
+    "Qwen/Qwen2.5-7B-Instruct",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "41705",
+    "--generation-config",
+    "vllm",
+    "--max-model-len",
+    "131072",
+    "--hf-overrides",
+    "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+    "--quantization",
+    "fp8_per_tensor",
+    "--kv-cache-dtype",
+    "fp8"
+  ],
+  "env": {
+    "VLLM_LOGGING_LEVEL": "DEBUG"
+  }
+}

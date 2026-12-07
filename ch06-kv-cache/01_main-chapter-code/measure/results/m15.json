@@ -1,0 +1,248 @@
+{
+  "id": "m15",
+  "title": "the 131,072 start with chapter 5's FP8 weights: bf16, fp8 and per-token-head caches",
+  "status": "ok",
+  "fp8w_bf16_131072": {
+    "started": true,
+    "available_kv_cache_gib": 10.26,
+    "kv_cache_size_tokens": 192080,
+    "max_concurrency": 1.47,
+    "line": "GPU KV cache size: 192,080 tokens, Maximum concurrency for 131,072 tokens per request: 1.47x",
+    "first_error_line": null,
+    "log": "results/logs/fp8w-bf16-131072.log",
+    "backend": {
+      "backend": "FLASH_ATTN",
+      "line": "Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'FLASHINFER', 'TRITON_ATTN', 'FLEX_ATTENTION'].",
+      "candidates": [
+        "FLASH_ATTN",
+        "FLASHINFER",
+        "TRITON_ATTN",
+        "FLEX_ATTENTION"
+      ],
+      "invalid_reasons": "{TURBOQUANT: [kv_cache_dtype not supported]}"
+    }
+  },
+  "fp8w_fp8_131072": {
+    "started": true,
+    "available_kv_cache_gib": 9.91,
+    "kv_cache_size_tokens": 371008,
+    "max_concurrency": 2.83,
+    "line": "GPU KV cache size: 371,008 tokens, Maximum concurrency for 131,072 tokens per request: 2.83x",
+    "first_error_line": null,
+    "log": "results/logs/fp8w-fp8-131072.log",
+    "backend": {
+      "backend": "FLASHINFER",
+      "line": "Using FLASHINFER attention backend out of potential backends: ['FLASHINFER', 'TRITON_ATTN'].",
+      "candidates": [
+        "FLASHINFER",
+        "TRITON_ATTN"
+      ],
+      "invalid_reasons": "{FLASH_ATTN: [kv_cache_dtype not supported, FP8 KV cache requires FA3 on SM90 or FA4 on SM100], FLEX_ATTENTION: [kv_cache_dtype not supported], TURBOQUANT: [kv_cache_dtype not supported]}"
+    }
+  },
+  "fp8w_fp8_per_token_head_131072": {
+    "started": true,
+    "available_kv_cache_gib": 10.26,
+    "kv_cache_size_tokens": 372608,
+    "max_concurrency": 2.84,
+    "line": "GPU KV cache size: 372,608 tokens, Maximum concurrency for 131,072 tokens per request: 2.84x",
+    "first_error_line": null,
+    "log": "results/logs/fp8w-fp8_per_token_head-131072.log",
+    "backend": {
+      "backend": "TRITON_ATTN",
+      "line": "Using TRITON_ATTN attention backend out of potential backends: ['TRITON_ATTN'].",
+      "candidates": [
+        "TRITON_ATTN"
+      ],
+      "invalid_reasons": "{FLASH_ATTN: [kv_cache_dtype not supported, FP8 KV cache requires FA3 on SM90 or FA4 on SM100], FLASHINFER: [kv_cache_dtype not supported], FLEX_ATTENTION: [kv_cache_dtype not supported], TURBOQUANT: [kv_cache_dtype not supported]}"
+    }
+  },
+  "run_log": {
+    "subcommand": "m15",
+    "argv": [
+      "run.py",
+      "m15"
+    ],
+    "started_utc": "2026-12-07T13:38:41Z",
+    "commands": [
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "47339",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-bf16-131072",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 47339 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "41705",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-fp8-131072",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 41705 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor --kv-cache-dtype fp8"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "34323",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-fp8_per_token_head-131072",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 34323 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor --kv-cache-dtype fp8_per_token_head"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "47339",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-bf16-131072 (reused from cache)",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 47339 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "41705",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-fp8-131072 (reused from cache)",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 41705 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor --kv-cache-dtype fp8"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "34323",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "DEBUG"
+        },
+        "note": "fp8w-fp8_per_token_head-131072 (reused from cache)",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 34323 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor --kv-cache-dtype fp8_per_token_head"
+      }
+    ],
+    "finished_utc": "2026-12-07T13:47:52Z",
+    "environment": {
+      "gpus": [
+        {
+          "name": "NVIDIA L4",
+          "driver": "580.82.07",
+          "memory_total_mib": 23034
+        }
+      ],
+      "cuda_supported_by_driver": "13.0",
+      "python_executable": "/usr/bin/python3",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "vllm": "0.30.0",
+        "transformers": "5.24.0",
+        "flashinfer-python": "0.6.18.post1",
+        "torch_cuda": "13.0",
+        "cuda_available": true
+      },
+      "vllm_executable": "/usr/local/bin/vllm",
+      "sources": {
+        "gpus": "nvidia-smi --query-gpu=name,driver_version,memory.total",
+        "cuda_supported_by_driver": "nvidia-smi header",
+        "packages": "importlib.metadata and torch.version.cuda in vLLM's interpreter"
+      }
+    }
+  }
+}

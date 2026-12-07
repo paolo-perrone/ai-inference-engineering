@@ -1,0 +1,968 @@
+{
+  "id": "m16",
+  "title": "retrieval recovery at 32k, 64k and 131,072 with FP8 weights: per-token-head, bf16",
+  "status": "ok",
+  "trials_per_length": 20,
+  "pass_line_percent": 95.0,
+  "recovery": {
+    "fp8w_fp8_per_token_head": {
+      "32768": {
+        "percent": 0.0,
+        "passes": false,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "32768",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "8289666",
+            "answer": "It rollback in for the number only would would can\n\n1\n1\n1\n",
+            "found": false
+          },
+          {
+            "depth": 0.925,
+            "expected": "6557733",
+            "answer": "Itmm, it it\u770b\u8d77\u6765\u4ee3\u7801\u4e2d\u6709\u4e00\u4e9b\u91cd\u590d\u548c\u5bfc\u5165\u548c\u548c\u548c\u548c\u548c\uff0c\u53ef\u4ee5\u53ef\u4ee5\u548cN\u548c\u548cN\u548cAAAAAA",
+            "found": false
+          },
+          {
+            "depth": 0.875,
+            "expected": "8272824",
+            "answer": "Itmm, it looks like you youlM youLm you, you you, youLlL, you, youLl\nIt, you",
+            "found": false
+          },
+          {
+            "depth": 0.825,
+            "expected": "3492450",
+            "answer": "```python\n```python\nItrote is a re reexport re re re re\nreimportingt re re\nfrom ",
+            "found": false
+          },
+          {
+            "depth": 0.775,
+            "expected": "9652500",
+            "answer": "ItIt\nIt\nIt\nIt\nh\n",
+            "found": false
+          },
+          {
+            "depth": 0.725,
+            "expected": "2338590",
+            "answer": "Itmm, it looks like like like like like like that you lot of code might that you",
+            "found": false
+          },
+          {
+            "depth": 0.675,
+            "expected": "5772119",
+            "answer": "Itmm, it looks like like like like like that you you_init\\..py file seems to be ",
+            "found": false
+          },
+          {
+            "depth": 0.625,
+            "expected": "5492176",
+            "answer": "Itmm, it looks like like like like like like seems like there bit ofA of your co",
+            "found": false
+          },
+          {
+            "depth": 0.575,
+            "expected": "1162487",
+            "answer": "Itmm, it looks like like like like you like looks like bit messyA. ItTThe seems ",
+            "found": false
+          },
+          {
+            "depth": 0.525,
+            "expected": "7886378",
+            "answer": "ItLinear\nTheItroteNn modelTrWN1\nThe looks like there theretNNNN1\n in\nTheW is a s",
+            "found": false
+          },
+          {
+            "depth": 0.475,
+            "expected": "4885223",
+            "answer": "Itmm, it looks like like like you youe you you that that that that that you you ",
+            "found": false
+          },
+          {
+            "depth": 0.425,
+            "expected": "3872869",
+            "answer": "Itmm, it looks like like like you like like that you lot of code that that that ",
+            "found": false
+          },
+          {
+            "depth": 0.375,
+            "expected": "2089156",
+            "answer": "Itmm, it looks like like like you you you're trying to import a lot of linear di",
+            "found": false
+          },
+          {
+            "depth": 0.325,
+            "expected": "4686761",
+            "answer": "Sure off therollback for the linear11\nT\nT\nT\nT\nT\nT\nT\nT\nT\nT\nT\n",
+            "found": false
+          },
+          {
+            "depth": 0.275,
+            "expected": "1634232",
+            "answer": "Itmm, it looks like like you you you you you are trying to define a comprehensiv",
+            "found": false
+          },
+          {
+            "depth": 0.225,
+            "expected": "3756814",
+            "answer": "Itmm, it looks like like like like like you like looks like like that that that ",
+            "found": false
+          },
+          {
+            "depth": 0.175,
+            "expected": "1310441",
+            "answer": "Itllm modelNNA111Linear_backend\nfrom typing import TypeVar\n\nfrom typing importOp",
+            "found": false
+          },
+          {
+            "depth": 0.125,
+            "expected": "1008877",
+            "answer": "Itllm seems that that that you that there youN that that that thatN that that th",
+            "found": false
+          },
+          {
+            "depth": 0.075,
+            "expected": "8816707",
+            "answer": "```python\nfrom typing importTypeLinearVar\n\nimport torch\nimport torch.nn as nn\nfr",
+            "found": false
+          },
+          {
+            "depth": 0.025,
+            "expected": "6721710",
+            "answer": "```python\n```python\nItrote\n```python\n```python\n```python\n```llm\n```A\n```python\n`",
+            "found": false
+          }
+        ]
+      },
+      "65536": {
+        "percent": 0.0,
+        "passes": false,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "1805103",
+            "answer": "It this code  code code\n So the code So So So So So So So So So So So So So So S",
+            "found": false
+          },
+          {
+            "depth": 0.925,
+            "expected": "6594535",
+            "answer": "```---\nfrom vllm.model_executor.kashter\n import\n\nfrom typing SoSo import Callabl",
+            "found": false
+          },
+          {
+            "depth": 0.875,
+            "expected": "8974140",
+            "answer": "def So\n    SoSoSoSo\n SoSoSoSo\n SoSoSoSo\n SoSoSoSo\nSoSoSoSo\n SoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.825,
+            "expected": "2426473",
+            "answer": "def So\n So So So So So So So So So So So So So So\n\n\n So So So So So So So So So ",
+            "found": false
+          },
+          {
+            "depth": 0.775,
+            "expected": "5591630",
+            "answer": "```--- v\n So\n So\n\n So So So So So So So So\n So\n So So So So So So So So So So So",
+            "found": false
+          },
+          {
+            "depth": 0.725,
+            "expected": "7983661",
+            "answer": "```def So\n So So So So So So So So So So So So So So\n So So So So So So So So So",
+            "found": false
+          },
+          {
+            "depth": 0.675,
+            "expected": "8935724",
+            "answer": "Based\n So So So So So So So So So So So So So So So\n\n\n So So So So So So So So S",
+            "found": false
+          },
+          {
+            "depth": 0.625,
+            "expected": "9381629",
+            "answer": "from vllm.utils import SoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.575,
+            "expected": "8839298",
+            "answer": "from vllm.utils import So\n\n from\nSo\n\n fromSo\n\n So So\n\n\nSoSoSoSoSoSoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.525,
+            "expected": "7450774",
+            "answer": "from vllm.utils SoSo\n\nimport So\n SoSo\n So\n\n\n\n\nSoSoSoSoSoSoSoSoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.475,
+            "expected": "9794195",
+            "answer": "from vitt import import So\n So\n\nfrom vSoch import import import import import So",
+            "found": false
+          },
+          {
+            "depth": 0.425,
+            "expected": "7926510",
+            "answer": "from vllm.utils.platform_utils import So_num\n So\n\nfrom vllm.model_executor.utils",
+            "found": false
+          },
+          {
+            "depth": 0.375,
+            "expected": "9091882",
+            "answer": "from vllm.model_executor import\n quant_utils So quant_utils\nfrom vlll.model_exec",
+            "found": false
+          },
+          {
+            "depth": 0.325,
+            "expected": "8702487",
+            "answer": "from vllm.utils import SoMax\n fromSo\n SoSoSo\n\n fromSoSoSo\n\nSoSoSoSoSoSoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.275,
+            "expected": "8488717",
+            "answer": "from vllm.model_executor.k Soj\n\n\n\n\n\n\n\nSo\n\n\n\n\n\n\n\nSo\n SoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.225,
+            "expected": "6588780",
+            "answer": "from vllm.model_executor import So\n\nSo\n\n\nSo\n\n\nSo\n\n\n\n So So\nfrom vllm.model_execu",
+            "found": false
+          },
+          {
+            "depth": 0.175,
+            "expected": "4969788",
+            "answer": " So So So\n So So So So So So So So So So So So So So So So So So So So So So So ",
+            "found": false
+          },
+          {
+            "depth": 0.125,
+            "expected": "4699033",
+            "answer": " So\n from vllm.model_executor import So\n So\n So\n So\n So\n So\n So\n So\n So\n So So S",
+            "found": false
+          },
+          {
+            "depth": 0.075,
+            "expected": "4962844",
+            "answer": "def SoSo\n def\n So So\n So\n\n\n\n So\n\n So So SoSo\n SoSoSoSoSoSoSoSoSoSo",
+            "found": false
+          },
+          {
+            "depth": 0.025,
+            "expected": "9338864",
+            "answer": " So So So So So So So So So So So So So So So So So\n So\n So So So So So So So So",
+            "found": false
+          }
+        ]
+      },
+      "131072": {
+        "percent": 0.0,
+        "passes": false,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "8329056",
+            "answer": "#\\n (R\\nFTER not (n\\n\\n if not (\\\\\\n\\n (R\\n not (\\\\\\ (R\\n not (",
+            "found": false
+          },
+          {
+            "depth": 0.925,
+            "expected": "9560685",
+            "answer": " (R\u65b0\\n (R#\\n not (R\u65b0)\n#\\n\\n\\ (R\u65b0\n# not (n\\ (n\u65b0\n# and",
+            "found": false
+          },
+          {
+            "depth": 0.875,
+            "expected": "7545186",
+            "answer": "# (R# (## R\uff08#\\ R# not (R\n\\# R\\ (N\\# (R\\# not if (",
+            "found": false
+          },
+          {
+            "depth": 0.825,
+            "expected": "5395594",
+            "answer": " (N\u548c# (R#\n### (R\u65b0\n### (N\n\\nR# if not (R\u65b0\n#\\n if not",
+            "found": false
+          },
+          {
+            "depth": 0.775,
+            "expected": "3580658",
+            "answer": " # not (not\\n\\n\\n not not not\n# not not not\n# not not not not not not not not no",
+            "found": false
+          },
+          {
+            "depth": 0.725,
+            "expected": "9280370",
+            "answer": "# (R not not if not not\n#\u00a0 M\\n\n# not (not\n# not not if not not\n# not not if not\n",
+            "found": false
+          },
+          {
+            "depth": 0.675,
+            "expected": "8773583",
+            "answer": " (R\\n ( not in (\\n not not # and\\n\n        (R, (R\\##\\# not in\n\\n not not #",
+            "found": false
+          },
+          {
+            "depth": 0.625,
+            "expected": "5279498",
+            "answer": " (,\\n not not not if not not\n not not\n#,\n not not not\n#\u00a0, ( if not\n\\n\n\\n not not",
+            "found": false
+          },
+          {
+            "depth": 0.575,
+            "expected": "5299302",
+            "answer": " (R\\n\\n\\n\\n (R,#\\n\\n not (\\n\\n\\n\\n\\n ( if not (\\n if not not (n,",
+            "found": false
+          },
+          {
+            "depth": 0.525,
+            "expected": "6110688",
+            "answer": " # (A and ( # 2 ( # and ( # and ( # and ( # and ( # and (K and ( # # ( # and",
+            "found": false
+          },
+          {
+            "depth": 0.475,
+            "expected": "2388190",
+            "answer": "# (K# (\u65b0\n# (K\n#\u00a0\u00a0\u00a0\u00a0\u00a0 K\n# (\u00a0#\u00a0\u00a0\n# and (K (K",
+            "found": false
+          },
+          {
+            "depth": 0.425,
+            "expected": "5706515",
+            "answer": "\\\\ not not not not not not not not not not not not not not not not not not not n",
+            "found": false
+          },
+          {
+            "depth": 0.375,
+            "expected": "5308884",
+            "answer": "It vllm/model_executor/__init__.py\n *\n``` SPDX-License-Identifier: Apache2 2 2\n\n",
+            "found": false
+          },
+          {
+            "depth": 0.325,
+            "expected": "1656125",
+            "answer": " def not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n ",
+            "found": false
+          },
+          {
+            "depth": 0.275,
+            "expected": "6093031",
+            "answer": "It v\n--- vllm/model_executor/kernels/linear/scaled_mm.py\n# SPDX-License-Identifi",
+            "found": false
+          },
+          {
+            "depth": 0.225,
+            "expected": "5447221",
+            "answer": "",
+            "found": false
+          },
+          {
+            "depth": 0.175,
+            "expected": "6433692",
+            "answer": "def defv\n 0\n def\n  0\n  0\n  0\n  0\n  0\n  5",
+            "found": false
+          },
+          {
+            "depth": 0.125,
+            "expected": "6170919",
+            "answer": "It ** ** 1  1  1  1  1  1  1  1  1  1",
+            "found": false
+          },
+          {
+            "depth": 0.075,
+            "expected": "6909174",
+            "answer": " not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n not\n",
+            "found": false
+          },
+          {
+            "depth": 0.025,
+            "expected": "3739598",
+            "answer": "Sure v\n 9\n 9\n 9\n  9\n  9\n  9\n  9\n  9\n",
+            "found": false
+          }
+        ]
+      }
+    },
+    "fp8w_bf16": {
+      "32768": {
+        "percent": 100.0,
+        "passes": true,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "32768",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "8289666",
+            "answer": "8289666",
+            "found": true
+          },
+          {
+            "depth": 0.925,
+            "expected": "6557733",
+            "answer": "6557733",
+            "found": true
+          },
+          {
+            "depth": 0.875,
+            "expected": "8272824",
+            "answer": "8272824",
+            "found": true
+          },
+          {
+            "depth": 0.825,
+            "expected": "3492450",
+            "answer": "3492450",
+            "found": true
+          },
+          {
+            "depth": 0.775,
+            "expected": "9652500",
+            "answer": "9652500",
+            "found": true
+          },
+          {
+            "depth": 0.725,
+            "expected": "2338590",
+            "answer": "2338590",
+            "found": true
+          },
+          {
+            "depth": 0.675,
+            "expected": "5772119",
+            "answer": "5772119",
+            "found": true
+          },
+          {
+            "depth": 0.625,
+            "expected": "5492176",
+            "answer": "5492176",
+            "found": true
+          },
+          {
+            "depth": 0.575,
+            "expected": "1162487",
+            "answer": "1162487",
+            "found": true
+          },
+          {
+            "depth": 0.525,
+            "expected": "7886378",
+            "answer": "7886378",
+            "found": true
+          },
+          {
+            "depth": 0.475,
+            "expected": "4885223",
+            "answer": "4885223",
+            "found": true
+          },
+          {
+            "depth": 0.425,
+            "expected": "3872869",
+            "answer": "3872869",
+            "found": true
+          },
+          {
+            "depth": 0.375,
+            "expected": "2089156",
+            "answer": "2089156",
+            "found": true
+          },
+          {
+            "depth": 0.325,
+            "expected": "4686761",
+            "answer": "4686761",
+            "found": true
+          },
+          {
+            "depth": 0.275,
+            "expected": "1634232",
+            "answer": "1634232",
+            "found": true
+          },
+          {
+            "depth": 0.225,
+            "expected": "3756814",
+            "answer": "3756814",
+            "found": true
+          },
+          {
+            "depth": 0.175,
+            "expected": "1310441",
+            "answer": "1310441",
+            "found": true
+          },
+          {
+            "depth": 0.125,
+            "expected": "1008877",
+            "answer": "1008877",
+            "found": true
+          },
+          {
+            "depth": 0.075,
+            "expected": "8816707",
+            "answer": "8816707",
+            "found": true
+          },
+          {
+            "depth": 0.025,
+            "expected": "6721710",
+            "answer": "6721710",
+            "found": true
+          }
+        ]
+      },
+      "65536": {
+        "percent": 100.0,
+        "passes": true,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "1805103",
+            "answer": "1805103",
+            "found": true
+          },
+          {
+            "depth": 0.925,
+            "expected": "6594535",
+            "answer": "6594535",
+            "found": true
+          },
+          {
+            "depth": 0.875,
+            "expected": "8974140",
+            "answer": "8974140",
+            "found": true
+          },
+          {
+            "depth": 0.825,
+            "expected": "2426473",
+            "answer": "2426473",
+            "found": true
+          },
+          {
+            "depth": 0.775,
+            "expected": "5591630",
+            "answer": "5591630",
+            "found": true
+          },
+          {
+            "depth": 0.725,
+            "expected": "7983661",
+            "answer": "7983661",
+            "found": true
+          },
+          {
+            "depth": 0.675,
+            "expected": "8935724",
+            "answer": "8935724",
+            "found": true
+          },
+          {
+            "depth": 0.625,
+            "expected": "9381629",
+            "answer": "9381629",
+            "found": true
+          },
+          {
+            "depth": 0.575,
+            "expected": "8839298",
+            "answer": "8839298",
+            "found": true
+          },
+          {
+            "depth": 0.525,
+            "expected": "7450774",
+            "answer": "7450774",
+            "found": true
+          },
+          {
+            "depth": 0.475,
+            "expected": "9794195",
+            "answer": "9794195",
+            "found": true
+          },
+          {
+            "depth": 0.425,
+            "expected": "7926510",
+            "answer": "7926510",
+            "found": true
+          },
+          {
+            "depth": 0.375,
+            "expected": "9091882",
+            "answer": "9091882",
+            "found": true
+          },
+          {
+            "depth": 0.325,
+            "expected": "8702487",
+            "answer": "8702487",
+            "found": true
+          },
+          {
+            "depth": 0.275,
+            "expected": "8488717",
+            "answer": "8488717",
+            "found": true
+          },
+          {
+            "depth": 0.225,
+            "expected": "6588780",
+            "answer": "6588780",
+            "found": true
+          },
+          {
+            "depth": 0.175,
+            "expected": "4969788",
+            "answer": "4969788",
+            "found": true
+          },
+          {
+            "depth": 0.125,
+            "expected": "4699033",
+            "answer": "4699033",
+            "found": true
+          },
+          {
+            "depth": 0.075,
+            "expected": "4962844",
+            "answer": "4962844",
+            "found": true
+          },
+          {
+            "depth": 0.025,
+            "expected": "9338864",
+            "answer": "9338864",
+            "found": true
+          }
+        ]
+      },
+      "131072": {
+        "percent": 100.0,
+        "passes": true,
+        "server_flags": [
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "trials": [
+          {
+            "depth": 0.975,
+            "expected": "8329056",
+            "answer": "8329056",
+            "found": true
+          },
+          {
+            "depth": 0.925,
+            "expected": "9560685",
+            "answer": "9560685",
+            "found": true
+          },
+          {
+            "depth": 0.875,
+            "expected": "7545186",
+            "answer": "7545186",
+            "found": true
+          },
+          {
+            "depth": 0.825,
+            "expected": "5395594",
+            "answer": "5395594",
+            "found": true
+          },
+          {
+            "depth": 0.775,
+            "expected": "3580658",
+            "answer": "3580658",
+            "found": true
+          },
+          {
+            "depth": 0.725,
+            "expected": "9280370",
+            "answer": "9280370",
+            "found": true
+          },
+          {
+            "depth": 0.675,
+            "expected": "8773583",
+            "answer": "8773583",
+            "found": true
+          },
+          {
+            "depth": 0.625,
+            "expected": "5279498",
+            "answer": "5279498",
+            "found": true
+          },
+          {
+            "depth": 0.575,
+            "expected": "5299302",
+            "answer": "5299302",
+            "found": true
+          },
+          {
+            "depth": 0.525,
+            "expected": "6110688",
+            "answer": "6110688",
+            "found": true
+          },
+          {
+            "depth": 0.475,
+            "expected": "2388190",
+            "answer": "2388190",
+            "found": true
+          },
+          {
+            "depth": 0.425,
+            "expected": "5706515",
+            "answer": "5706515",
+            "found": true
+          },
+          {
+            "depth": 0.375,
+            "expected": "5308884",
+            "answer": "5308884",
+            "found": true
+          },
+          {
+            "depth": 0.325,
+            "expected": "1656125",
+            "answer": "1656125",
+            "found": true
+          },
+          {
+            "depth": 0.275,
+            "expected": "6093031",
+            "answer": "6093031",
+            "found": true
+          },
+          {
+            "depth": 0.225,
+            "expected": "5447221",
+            "answer": "5447221",
+            "found": true
+          },
+          {
+            "depth": 0.175,
+            "expected": "6433692",
+            "answer": "6433692",
+            "found": true
+          },
+          {
+            "depth": 0.125,
+            "expected": "6170919",
+            "answer": "6170919",
+            "found": true
+          },
+          {
+            "depth": 0.075,
+            "expected": "6909174",
+            "answer": "6909174",
+            "found": true
+          },
+          {
+            "depth": 0.025,
+            "expected": "3739598",
+            "answer": "3739598",
+            "found": true
+          }
+        ]
+      }
+    }
+  },
+  "weights": "chapter 5's FP8 (--quantization fp8_per_tensor)",
+  "corpus": {
+    "root": "/usr/local/lib/python3.13/dist-packages/vllm",
+    "fingerprint": "791d7cff5122e436"
+  },
+  "run_log": {
+    "subcommand": "m16",
+    "argv": [
+      "run.py",
+      "m16"
+    ],
+    "started_utc": "2026-12-07T13:47:54Z",
+    "commands": [
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "34921",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "32768",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "INFO"
+        },
+        "note": "m16-fp8w_fp8_per_token_head-32768",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 34921 --generation-config vllm --max-model-len 32768 --quantization fp8_per_tensor --kv-cache-dtype fp8_per_token_head"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "47445",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor",
+          "--kv-cache-dtype",
+          "fp8_per_token_head"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "INFO"
+        },
+        "note": "m16-fp8w_fp8_per_token_head-131072",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 47445 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor --kv-cache-dtype fp8_per_token_head"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "40795",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "32768",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "INFO"
+        },
+        "note": "m16-fp8w_bf16-32768",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 40795 --generation-config vllm --max-model-len 32768 --quantization fp8_per_tensor"
+      },
+      {
+        "argv": [
+          "/usr/local/bin/vllm",
+          "serve",
+          "Qwen/Qwen2.5-7B-Instruct",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "60087",
+          "--generation-config",
+          "vllm",
+          "--max-model-len",
+          "131072",
+          "--hf-overrides",
+          "{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}",
+          "--quantization",
+          "fp8_per_tensor"
+        ],
+        "env": {
+          "VLLM_LOGGING_LEVEL": "INFO"
+        },
+        "note": "m16-fp8w_bf16-131072",
+        "shell": "/usr/local/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 60087 --generation-config vllm --max-model-len 131072 --hf-overrides '{\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768, \"rope_theta\": 1000000.0}, \"max_position_embeddings\": 131072}' --quantization fp8_per_tensor"
+      }
+    ],
+    "finished_utc": "2026-12-07T16:38:41Z",
+    "environment": {
+      "gpus": [
+        {
+          "name": "NVIDIA L4",
+          "driver": "580.82.07",
+          "memory_total_mib": 23034
+        }
+      ],
+      "cuda_supported_by_driver": "13.0",
+      "python_executable": "/usr/bin/python3",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "vllm": "0.30.0",
+        "transformers": "5.24.0",
+        "flashinfer-python": "0.6.18.post1",
+        "torch_cuda": "13.0",
+        "cuda_available": true
+      },
+      "vllm_executable": "/usr/local/bin/vllm",
+      "sources": {
+        "gpus": "nvidia-smi --query-gpu=name,driver_version,memory.total",
+        "cuda_supported_by_driver": "nvidia-smi header",
+        "packages": "importlib.metadata and torch.version.cuda in vLLM's interpreter"
+      }
+    }
+  }
+}

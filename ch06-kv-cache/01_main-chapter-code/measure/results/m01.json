@@ -1,0 +1,89 @@
+{
+  "id": "m01",
+  "title": "usable device memory and the run environment",
+  "status": "ok",
+  "gpus": [
+    {
+      "name": "NVIDIA L4",
+      "memory_total_mib": 23034
+    }
+  ],
+  "memory_total_mib": 23034,
+  "host_memory": {
+    "MemTotal_mib": 54229,
+    "MemAvailable_mib": 52403
+  },
+  "disk_free_gb": 115.5,
+  "preflight_warnings": [],
+  "environment": {
+    "gpus": [
+      {
+        "name": "NVIDIA L4",
+        "driver": "580.82.07",
+        "memory_total_mib": 23034
+      }
+    ],
+    "cuda_supported_by_driver": "13.0",
+    "python_executable": "/usr/bin/python3",
+    "packages": {
+      "torch": "2.13.0+cu130",
+      "vllm": "0.30.0",
+      "transformers": "5.24.0",
+      "flashinfer-python": "0.6.18.post1",
+      "torch_cuda": "13.0",
+      "cuda_available": true
+    },
+    "vllm_executable": "/usr/local/bin/vllm",
+    "sources": {
+      "gpus": "nvidia-smi --query-gpu=name,driver_version,memory.total",
+      "cuda_supported_by_driver": "nvidia-smi header",
+      "packages": "importlib.metadata and torch.version.cuda in vLLM's interpreter"
+    }
+  },
+  "run_log": {
+    "subcommand": "m01",
+    "argv": [
+      "run.py",
+      "m01"
+    ],
+    "started_utc": "2026-12-07T13:38:31Z",
+    "commands": [
+      {
+        "argv": [
+          "nvidia-smi",
+          "--query-gpu=name,memory.total",
+          "--format=csv,noheader"
+        ],
+        "env": {},
+        "note": null,
+        "shell": "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
+      }
+    ],
+    "finished_utc": "2026-12-07T13:38:34Z",
+    "environment": {
+      "gpus": [
+        {
+          "name": "NVIDIA L4",
+          "driver": "580.82.07",
+          "memory_total_mib": 23034
+        }
+      ],
+      "cuda_supported_by_driver": "13.0",
+      "python_executable": "/usr/bin/python3",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "vllm": "0.30.0",
+        "transformers": "5.24.0",
+        "flashinfer-python": "0.6.18.post1",
+        "torch_cuda": "13.0",
+        "cuda_available": true
+      },
+      "vllm_executable": "/usr/local/bin/vllm",
+      "sources": {
+        "gpus": "nvidia-smi --query-gpu=name,driver_version,memory.total",
+        "cuda_supported_by_driver": "nvidia-smi header",
+        "packages": "importlib.metadata and torch.version.cuda in vLLM's interpreter"
+      }
+    }
+  }
+}

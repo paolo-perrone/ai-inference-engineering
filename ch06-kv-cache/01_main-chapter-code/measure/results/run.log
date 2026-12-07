@@ -1,0 +1,19 @@
+@@START m15 2026-12-07T13:38:41Z
+== m15: the 131,072 start with chapter 5's FP8 weights: bf16, fp8 and per-token-head caches (planning estimate 9 GPU-minutes)
+   ok: results/m15.json
+@@END m15 2026-12-07T13:47:54Z
+@@START m16 2026-12-07T13:47:54Z
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (265888 > 131072). Running this sequence through the model will result in indexing errors
+== m16: retrieval recovery at 32k, 64k and 131,072 with FP8 weights: per-token-head, bf16 (planning estimate 80 GPU-minutes)
+  prompt needle at 32,768 (20 trials): 32,736 tokens (exact) + 32 answer fits max_model_len 32,768
+  prompt needle at 65,536 (20 trials): 65,504 tokens (exact) + 32 answer fits max_model_len 65,536
+  prompt needle at 131,072 (20 trials): 131,040 tokens (exact) + 32 answer fits max_model_len 131,072
+   ok: results/m16.json
+@@END m16 2026-12-07T16:38:44Z
+@@START m17 2026-12-07T16:38:44Z
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (229429 > 131072). Running this sequence through the model will result in indexing errors
+== m17: sessions running over one shared 120k prefix, FP8 weights with the bf16 cache (planning estimate 15 GPU-minutes)
+  prompt shared-prefix session: 128,000 tokens (exact) + 3000 answer fits max_model_len 131,072
+   ok: results/m17.json
+@@END m17 2026-12-07T16:45:15Z
+@@ALLDONE 2026-12-07T16:45:15Z
