@@ -1,0 +1,121 @@
+{
+  "id": "m07",
+  "title": "The 2 phases under a locked SM clock",
+  "machine": "spark",
+  "fields": {
+    "max_sm_mhz": 3003.0,
+    "locks": {
+      "driver": {
+        "ttft_s": 0.264,
+        "decode_step_ms": 72.34,
+        "ttft_spread_s": 0.005,
+        "decode_step_spread_ms": 0.16,
+        "sm_mhz_median": 2567.0,
+        "power_w_median": 36.05,
+        "samples": 146
+      },
+      "1800": {
+        "ttft_s": 0.314,
+        "decode_step_ms": 73.08,
+        "ttft_spread_s": 0.004,
+        "decode_step_spread_ms": 0.06,
+        "sm_mhz_median": 1794.0,
+        "power_w_median": 16.15,
+        "samples": 147
+      },
+      "1400": {
+        "ttft_s": 0.381,
+        "decode_step_ms": 73.84,
+        "ttft_spread_s": 0.008,
+        "decode_step_spread_ms": 0.04,
+        "sm_mhz_median": 1397.0,
+        "power_w_median": 13.45,
+        "samples": 149
+      },
+      "1000": {
+        "ttft_s": 0.516,
+        "decode_step_ms": 77.54,
+        "ttft_spread_s": 0.007,
+        "decode_step_spread_ms": 0.04,
+        "sm_mhz_median": 988.0,
+        "power_w_median": 12.12,
+        "samples": 158
+      },
+      "600": {
+        "ttft_s": 0.815,
+        "decode_step_ms": 95.37,
+        "ttft_spread_s": 0.006,
+        "decode_step_spread_ms": 0.02,
+        "sm_mhz_median": 604.0,
+        "power_w_median": 10.11,
+        "samples": 195
+      }
+    },
+    "locks_measured": 5
+  },
+  "commands": [
+    "/home/paoloap/aie/venv/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 34513 --no-enable-prefix-caching --dtype bfloat16 --generation-config vllm --kv-cache-memory-bytes 8589934592",
+    "sudo -n nvidia-smi -rgc",
+    "sudo -n nvidia-smi -lgc 1800,1800",
+    "sudo -n nvidia-smi -lgc 1400,1400",
+    "sudo -n nvidia-smi -lgc 1000,1000",
+    "sudo -n nvidia-smi -lgc 600,600",
+    "sudo -n nvidia-smi -rgc"
+  ],
+  "run_log": {
+    "utc": "20261207T141724Z",
+    "accelerator": {
+      "vendor": "nvidia",
+      "gpus": [
+        {
+          "name": "NVIDIA GB10",
+          "driver": "580.196.07",
+          "power_default_w": "[N/A]",
+          "power_min_w": "[N/A]",
+          "power_max_w": "[N/A]"
+        }
+      ],
+      "cuda_supported_by_driver": "13.0"
+    },
+    "host": {
+      "machine": "aarch64",
+      "logical_cpus": 20,
+      "Model name": "Cortex-A725",
+      "Thread(s) per core": "1",
+      "Core(s) per socket": "10",
+      "Socket(s)": "1",
+      "L3 cache": "24 MiB (2 instances)",
+      "NUMA node(s)": "1",
+      "mem_total_gb": 127.6
+    },
+    "torch_cuda_hip": "13.0 None",
+    "python": "3.12.3",
+    "versions": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.26.0",
+      "accelerate": null
+    },
+    "pins": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0",
+      "llama.cpp": "v1.0.0"
+    },
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "dtype": "bfloat16",
+    "argv": [
+      "/home/paoloap/aie/venv/bin/python",
+      "run.py",
+      "m07"
+    ],
+    "vllm_env": {},
+    "WARNING_off_pin": {
+      "transformers": {
+        "pinned": "5.17.0",
+        "installed": "5.26.0"
+      }
+    }
+  }
+}
