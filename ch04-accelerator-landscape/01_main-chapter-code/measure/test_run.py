@@ -233,9 +233,9 @@ class HfMap(unittest.TestCase):
 
 class Contract(unittest.TestCase):
     def test_ids_and_machines(self):
-        self.assertEqual(sorted(run.BY_ID), [f"m{i:02d}" for i in range(1, 7)])
+        self.assertEqual(sorted(run.BY_ID), [f"m{i:02d}" for i in range(1, 8)])
         self.assertEqual(run.ids_for("l4"), ["m04", "m01", "m03"])
-        self.assertEqual(run.ids_for("spark"), ["m03", "m02"])
+        self.assertEqual(run.ids_for("spark"), ["m03", "m02", "m07"])
         self.assertEqual(run.dry_checks(), [])
 
     def test_dry_run_every_id(self):
@@ -249,6 +249,20 @@ class Contract(unittest.TestCase):
     def test_cli_list(self):
         p = subprocess.run([sys.executable, str(HERE / "run.py"), "--list"], capture_output=True, text=True)
         self.assertEqual(p.stdout.split(), ["m04", "m01", "m03"])
+
+
+class ClockLock(unittest.TestCase):
+    def test_clock_sample_tolerates_na_power(self):
+        self.assertEqual(logparse.smi_clock_sample("2418, [N/A]"), {"sm_mhz": 2418.0, "power_w": None})
+        self.assertEqual(logparse.smi_clock_sample("1400, 31.5"), {"sm_mhz": 1400.0, "power_w": 31.5})
+        self.assertIsNone(logparse.smi_clock_sample("[N/A], 31.5"))
+        self.assertIsNone(logparse.smi_clock_sample("1400"))
+
+    def test_lock_commands(self):
+        tail = lambda m: run.clock_cmd(m)[-3:] if m else run.clock_cmd(m)[-2:]
+        self.assertEqual(tail(1400), ["nvidia-smi", "-lgc", "1400,1400"])
+        self.assertEqual(tail(None), ["nvidia-smi", "-rgc"])
+        self.assertEqual(run.SM_LOCKS_MHZ[0], None)   # the driver's own clock is measured first
 
 
 if __name__ == "__main__":

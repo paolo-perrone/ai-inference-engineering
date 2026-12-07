@@ -93,3 +93,23 @@ def smi_sample(text):
         return dict(zip(("sm_mhz", "mem_mhz", "power_w", "limit_w"), map(float, parts)))
     except ValueError:
         return None
+
+
+def smi_clock_sample(text):
+    """One row of `nvidia-smi --query-gpu=clocks.sm,power.draw --format=csv,noheader,nounits`.
+
+    The SM clock must be a number; power draw is None where the driver prints [N/A], as the
+    DGX Spark's may. Returns None for any other row."""
+    parts = [p.strip() for p in text.strip().split(",")]
+    if len(parts) != 2:
+        return None
+    try:
+        sm = float(parts[0])
+    except ValueError:
+        return None
+    try:
+        power = float(parts[1])
+    except ValueError:
+        power = None
+    return {"sm_mhz": sm, "power_w": power}
+

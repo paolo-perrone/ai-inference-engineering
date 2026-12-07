@@ -438,6 +438,102 @@ def m03(ctx):
     return f
 
 
+# ------------------------------------------------------------------ m07, a locked SM clock
+
+# None runs at the driver's own clock. A power cap acts by lowering the SM clock (research
+# report 3, from NVIDIA's nvidia-smi documentation). Where the driver prints no power limit,
+# as the DGX Spark's 580.196.07 does (m03.json), locking the clock with -lgc sets that lever
+# directly; an NVIDIA forum sweep on the Spark used the same command.
+SM_LOCKS_MHZ = (None, 1800, 1400, 1000, 600)
+LOCK_SLACK_MHZ = 60          # a median SM clock this far above a lock means the lock did not apply
+
+
+def sudo_prefix():
+    return ["sudo", "-n"] if hasattr(os, "geteuid") and os.geteuid() != 0 else []
+
+
+def clock_cmd(mhz):
+    return sudo_prefix() + (["nvidia-smi", "-rgc"] if mhz is None
+                            else ["nvidia-smi", "-lgc", f"{mhz},{mhz}"])
+
+
+def lock_clock(ctx, mhz):
+    what = "reset the SM clock" if mhz is None else f"lock the SM clock at {mhz} MHz"
+    p = ctx.sh(clock_cmd(mhz), what, check=False)
+    if p is not None and p.returncode:
+        raise RuntimeError(f"the driver refused to {what}: {(p.stdout + p.stderr).strip()[-500:]}")
+
+
+class ClockSampler(threading.Thread):
+    """nvidia-smi every 0.5 s: SM clock and power draw."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.rows, self.stop = [], threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            s = logparse.smi_clock_sample(common.out(["nvidia-smi", "--query-gpu=clocks.sm,power.draw",
+                                                      "--format=csv,noheader,nounits"]))
+            if s:
+                self.rows.append(s)
+            time.sleep(0.5)
+
+
+def lock_key(mhz):
+    return "driver" if mhz is None else f"{mhz}"
+
+
+def m07(ctx):
+    if ctx.dry:
+        engine(ctx, SERVE_FLAGS, "clocklock")
+        for mhz in SM_LOCKS_MHZ:
+            ctx.note(clock_cmd(mhz), "SM clock")
+            steps(ctx, "<url>", "at " + ("the driver's clock" if mhz is None else f"{mhz} MHz"))
+        ctx.note(clock_cmd(None), "restore the driver's clock")
+        return None
+    if sudo_prefix():
+        p = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError("sudo needs a password: run `sudo -v` in this terminal, then this run")
+    top = common.out(["nvidia-smi", "--query-gpu=clocks.max.sm", "--format=csv,noheader,nounits"]).strip()
+    f = {"max_sm_mhz": float(top) if top.replace(".", "", 1).isdigit() else None, "locks": {}}
+    proc, url, cmd, logf, _ = engine(ctx, SERVE_FLAGS + unified_memory_flags(), "clocklock")
+    try:
+        for mhz in SM_LOCKS_MHZ:
+            key = lock_key(mhz)
+            try:
+                lock_clock(ctx, mhz)
+                time.sleep(2)
+                smp = ClockSampler()
+                smp.start()
+                try:
+                    r = steps(ctx, url, f"at {key} MHz")
+                finally:
+                    smp.stop.set()
+                    smp.join()
+            except Exception as e:          # keep the locks already measured
+                f["locks"][key] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+            sm = [x["sm_mhz"] for x in smp.rows]
+            pw = [x["power_w"] for x in smp.rows if x["power_w"] is not None]
+            row = {"ttft_s": r["ttft_s"], "decode_step_ms": r["decode_step_ms"],
+                   "ttft_spread_s": r["ttft_spread_s"], "decode_step_spread_ms": r["decode_step_spread_ms"],
+                   "sm_mhz_median": common.med_spread(sm)[0] if sm else None,
+                   "power_w_median": common.med_spread(pw)[0] if pw else None, "samples": len(smp.rows)}
+            if mhz is not None and row["sm_mhz_median"] is not None and row["sm_mhz_median"] > mhz + LOCK_SLACK_MHZ:
+                row["error"] = f"asked for {mhz} MHz, the SM clock ran at a median of {row['sm_mhz_median']:g}"
+            f["locks"][key] = row
+    finally:
+        mini.stop_engine(proc, logf)
+        try:
+            lock_clock(ctx, None)
+        except RuntimeError as e:
+            f["restore_error"] = str(e)
+    measured = [v for v in f["locks"].values() if "error" not in v]
+    f["locks_measured"] = len(measured) if len(measured) >= 2 else None
+    return f
+
+
 # ------------------------------------------------------------------ m04, tokens per dollar
 
 def m04(ctx):
@@ -567,6 +663,8 @@ MEASUREMENTS = [
     ("m05", m05, "The fixture on an AMD Instinct card, default and AITER attention", "amd", 25,
      ["default", "aiter_fa", "default_over_aiter_decode", "default_over_aiter_decode_long"]),
     ("m06", m06, "One answer timed from Groq and Cerebras", "api", 2, []),
+    ("m07", m07, "The 2 phases under a locked SM clock", "spark", 12,
+     ["max_sm_mhz", "locks", "locks_measured"]),
 ]
 BY_ID = {m[0]: m for m in MEASUREMENTS}
 MACHINES = ("l4", "spark", "amd", "api", "none")
@@ -607,8 +705,8 @@ def dry_checks():
         problems.append("the -ngl mapping no longer gives 29, 22, 15 for 0, 7, 14 CPU layers")
     if mini.count_tokens(common.mini_prompt_text()) != BENCH_DEPTH:
         problems.append("the mini-session prompt no longer estimates to 1,457 tokens")
-    if sorted(BY_ID) != [f"m{i:02d}" for i in range(1, 7)]:
-        problems.append(f"measurement ids are not m01..m06: {sorted(BY_ID)}")
+    if sorted(BY_ID) != [f"m{i:02d}" for i in range(1, 8)]:
+        problems.append(f"measurement ids are not m01..m07: {sorted(BY_ID)}")
     return problems
 
 
