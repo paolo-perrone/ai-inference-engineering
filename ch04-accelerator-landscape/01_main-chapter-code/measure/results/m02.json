@@ -1,0 +1,76 @@
+{
+  "id": "m02",
+  "title": "The fixture on a DGX Spark",
+  "machine": "spark",
+  "fields": {
+    "decode_step_ms": 71.79,
+    "decode_step_spread_ms": 0.13,
+    "ttft_s": 0.263,
+    "ttft_spread_s": 0.003,
+    "graphs_off_over_on": 1.007,
+    "achieved_gb_per_s": 196.4,
+    "share_of_273_gb_per_s": 0.719,
+    "predicted_step_ms_273": 51.6,
+    "prefill_tflops_implied": 72.2,
+    "ch2_run_log": "runs/20261207T112546Z-graphs-pair.json"
+  },
+  "commands": [
+    "/home/paoloap/aie/venv/bin/vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 48963 --no-enable-prefix-caching --generation-config vllm --kv-cache-memory-bytes 8589934592"
+  ],
+  "run_log": {
+    "utc": "20261207T113255Z",
+    "accelerator": {
+      "vendor": "nvidia",
+      "gpus": [
+        {
+          "name": "NVIDIA GB10",
+          "driver": "580.196.07",
+          "power_default_w": "[N/A]",
+          "power_min_w": "[N/A]",
+          "power_max_w": "[N/A]"
+        }
+      ],
+      "cuda_supported_by_driver": "13.0"
+    },
+    "host": {
+      "machine": "aarch64",
+      "logical_cpus": 20,
+      "Model name": "Cortex-A725",
+      "Thread(s) per core": "1",
+      "Core(s) per socket": "10",
+      "Socket(s)": "1",
+      "L3 cache": "24 MiB (2 instances)",
+      "NUMA node(s)": "1",
+      "mem_total_gb": 127.6
+    },
+    "torch_cuda_hip": "13.0 None",
+    "python": "3.12.3",
+    "versions": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.26.0",
+      "accelerate": null
+    },
+    "pins": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0",
+      "llama.cpp": "v1.0.0"
+    },
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "dtype": "bfloat16",
+    "argv": [
+      "/home/paoloap/aie/venv/bin/python",
+      "run.py",
+      "m02"
+    ],
+    "vllm_env": {},
+    "WARNING_off_pin": {
+      "transformers": {
+        "pinned": "5.17.0",
+        "installed": "5.26.0"
+      }
+    }
+  }
+}

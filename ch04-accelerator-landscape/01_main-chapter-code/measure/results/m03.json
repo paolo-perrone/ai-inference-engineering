@@ -1,0 +1,79 @@
+{
+  "id": "m03",
+  "title": "The 2 phases under a power cap",
+  "machine": [
+    "l4",
+    "spark"
+  ],
+  "fields": {
+    "limits_w": {
+      "start": null,
+      "default": null,
+      "min": null,
+      "max": null
+    },
+    "caps": null,
+    "unsupported": "the driver prints no power limit on this machine, so no cap was set"
+  },
+  "missing_fields": [
+    "caps",
+    "caps_measured"
+  ],
+  "commands": [],
+  "run_log": {
+    "utc": "20261205T144603Z",
+    "accelerator": {
+      "vendor": "nvidia",
+      "gpus": [
+        {
+          "name": "NVIDIA GB10",
+          "driver": "580.196.07",
+          "power_default_w": "[N/A]",
+          "power_min_w": "[N/A]",
+          "power_max_w": "[N/A]"
+        }
+      ],
+      "cuda_supported_by_driver": "13.0"
+    },
+    "host": {
+      "machine": "aarch64",
+      "logical_cpus": 20,
+      "Model name": "Cortex-A725",
+      "Thread(s) per core": "1",
+      "Core(s) per socket": "10",
+      "Socket(s)": "1",
+      "L3 cache": "24 MiB (2 instances)",
+      "NUMA node(s)": "1",
+      "mem_total_gb": 127.6
+    },
+    "torch_cuda_hip": "13.0 None",
+    "python": "3.12.3",
+    "versions": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.26.0",
+      "accelerate": null
+    },
+    "pins": {
+      "vllm": "0.30.0",
+      "torch": "2.13.0",
+      "transformers": "5.17.0",
+      "accelerate": "1.16.0",
+      "llama.cpp": "v1.0.0"
+    },
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "dtype": "bfloat16",
+    "argv": [
+      "/home/paoloap/aie/venv/bin/python",
+      "run.py",
+      "m03"
+    ],
+    "vllm_env": {},
+    "WARNING_off_pin": {
+      "transformers": {
+        "pinned": "5.17.0",
+        "installed": "5.26.0"
+      }
+    }
+  }
+}
