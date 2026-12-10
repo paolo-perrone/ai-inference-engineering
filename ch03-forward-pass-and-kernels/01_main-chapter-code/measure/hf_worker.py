@@ -227,6 +227,9 @@ def mode_ablation(a):
     return out
 
 
+LAST_OOM = {}   # fits() keeps the out-of-memory message of its last failed probe here
+
+
 def fits(model, tok, length):
     """One prefill at exactly `length` tokens: True if it ran, False if it ran out of memory."""
     import gc
@@ -237,7 +240,8 @@ def fits(model, tok, length):
             model(x, use_cache=False, logits_to_keep=1)
         torch.cuda.synchronize()
         return True
-    except torch.cuda.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError as e:
+        LAST_OOM.update(prompt_len=length, error=str(e).splitlines()[0])
         return False
     finally:
         del x
@@ -245,17 +249,21 @@ def fits(model, tok, length):
         torch.cuda.empty_cache()
 
 
-def oom_search(model, tok, ran, failed, step):
+def oom_search(model, tok, ran, failed, step, probe=None):
     """The out-of-memory prompt length, to the nearest `step` tokens: the shortest length
     that fails, with the longest that runs `step` below it. With no failure yet, the bound
-    doubles up to the model's 32,768-token context; then it bisects on multiples of `step`."""
+    doubles up to the model's 32,768-token context; then it bisects on multiples of `step`.
+    `probe(length)` answers True when that length ran; by default one prefill in this process."""
+    if probe is None:
+        def probe(n):
+            return fits(model, tok, n)
     limit = common.MAX_CONTEXT
     probes = []
     lo = (ran // step) * step
     hi = failed
     while hi is None:
         nxt = min(max(lo, step) * 2, limit)
-        ok = fits(model, tok, nxt)
+        ok = probe(nxt)
         probes.append({"prompt_len": nxt, "ran": ok})
         if ok:
             lo = nxt
@@ -267,15 +275,98 @@ def oom_search(model, tok, ran, failed, step):
     hi = -(-hi // step) * step
     while hi - lo > step:
         mid = ((lo + hi) // 2 // step) * step
-        ok = fits(model, tok, mid)
+        ok = probe(mid)
         probes.append({"prompt_len": mid, "ran": ok})
         lo, hi = (mid, hi) if ok else (lo, mid)
-    return {"step": step, "probes": probes, "longest_ran": lo, "oom_length": hi,
-            "note": "one prefill per probe; an earlier out-of-memory error can leave the "
-                    "allocator fragmented, so the length is a lower bound on what fits"}
+    return {"step": step, "probes": probes, "longest_ran": lo, "oom_length": hi}
+
+
+def mode_fits(a):
+    """One prefill at exactly --length tokens in a fresh process, so no earlier out-of-memory
+    error has left the allocator fragmented (the in-process search put eager's limit at 4,864
+    tokens while its own rows put 4,864 near 6.9 of about 8.1 GB free; review 9, 2026-11-02)."""
+    import gc
+    import torch
+    tok = load_tokenizer()
+    model = load_model(a.impl)
+    torch.cuda.synchronize()
+    # Loading leaves freed blocks in PyTorch's cache, held but unusable for one large request;
+    # the ablation empties the cache before each length, so the probe does too.
+    gc.collect()
+    torch.cuda.empty_cache()
+    after_load = torch.cuda.memory_allocated()
+    free, total = torch.cuda.mem_get_info()
+    torch.cuda.reset_peak_memory_stats()
+    ran = fits(model, tok, a.length)
+    out = {"impl": attn_record(model, a.impl), "prompt_len": a.length, "ran": ran,
+           "weights_allocated_gb": after_load / 1e9, "free_gb_after_load": free / 1e9,
+           "total_gb": total / 1e9}
+    if not ran:
+        out["oom_error"] = LAST_OOM.get("error")
+    if ran:
+        peak = torch.cuda.max_memory_allocated()
+        out.update(peak_gb=peak / 1e9, peak_above_weights_gb=(peak - after_load) / 1e9)
+    return out
 
 
 # ------------------------------------------------------------------ measurement 13
+
+SDPA_BACKENDS = ("efficient", "flash", "math", "cudnn")
+
+
+def sdpa_pin(name):
+    """A context that limits PyTorch's scaled_dot_product_attention to one backend, or None.
+
+    torch.compile changes which attention kernel sdpa runs, not just how the layers around it
+    are fused: compiled, transformers 5.17.0 passes an explicit attention mask, FlashAttention
+    refuses a mask ("Flash Attention does not support non-null attn_mask"), and PyTorch drops
+    to its memory-efficient kernel without a warning. Eager prefill passes no mask and keeps the
+    4 shared key and value heads (enable_gqa), which the memory-efficient kernel refuses ("No
+    available kernel"). cuDNN's attention takes both, so "cudnn" pins the same kernel in both
+    arms. Measured on an L4, 2026-11-02."""
+    if not name:
+        return None
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    backend = {"efficient": SDPBackend.EFFICIENT_ATTENTION, "flash": SDPBackend.FLASH_ATTENTION,
+               "math": SDPBackend.MATH, "cudnn": SDPBackend.CUDNN_ATTENTION}[name]
+    return lambda: sdpa_kernel([backend])
+
+
+def kernel_category(name):
+    n = name.lower()
+    if "flash" in n or "fmha" in n or "attention" in n:
+        return "attention"
+    if n.startswith("triton") or "triton_" in n:
+        return "compiler-generated (triton)"
+    if any(s in n for s in ("gemm", "gemv", "cutlass", "nvjet", "xmma", "cublas", "splitk",
+                            "sm80_", "sm89_", "sm90_", "ampere_")):
+        return "matmul"
+    if "memcpy" in n or "memset" in n:
+        return "memcpy/memset"
+    return "other (eager elementwise, norm, copy, reduce)"
+
+
+def kernel_summary(averages):
+    """GPU kernels of one profiled call, by category. Takes prof.key_averages() and keeps only
+    device-side entries: an inductor kernel also has a CPU-side launch op of the same name
+    whose self device time repeats the kernel's, which would count it twice."""
+    rows = [e for e in averages
+            if str(getattr(e, "device_type", "")).endswith("CUDA")
+            and (getattr(e, "self_device_time_total", 0) or 0) > 0]
+    cats = {}
+    for e in rows:
+        c = cats.setdefault(kernel_category(e.key), {"kernels": 0, "ms": 0.0})
+        c["kernels"] += int(e.count)
+        c["ms"] += e.self_device_time_total / 1000
+    return {"kernels": sum(int(e.count) for e in rows),
+            "gpu_ms": round(sum(e.self_device_time_total for e in rows) / 1000, 3),
+            "by_category": {k: {"kernels": v["kernels"], "ms": round(v["ms"], 3)}
+                            for k, v in sorted(cats.items(), key=lambda kv: -kv[1]["ms"])},
+            "attention_kernels": sorted({e.key[:160] for e in rows
+                                         if kernel_category(e.key) == "attention"}),
+            "fused_kernels": sorted({e.key[:120] for e in rows
+                                     if kernel_category(e.key).startswith("compiler")})}
+
 
 def _static_cache(model, max_len):
     from transformers import StaticCache
@@ -284,6 +375,16 @@ def _static_cache(model, max_len):
 
 def mode_fusion(a):
     """Prefill and decode-step time, eager PyTorch against torch.compile, same attention."""
+    import os
+    import tempfile
+    inductor_cache = None
+    if a.compile:
+        # torch.compile's on-disk caches key on the traced graph, where sdpa is one call whatever
+        # backend sdpa_pin allows, so a graph compiled under another pin is reused without a
+        # word (an earlier "efficient" graph ran under a "cudnn" pin, L4, 2026-11-02). A fresh
+        # cache directory per run compiles from scratch. Set before torch is imported.
+        inductor_cache = tempfile.mkdtemp(prefix="ch3-inductor-")
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
     import torch
     tok = load_tokenizer()
     model = load_model(a.impl)
@@ -298,6 +399,13 @@ def mode_fusion(a):
         # mode="default": inductor fusion without CUDA graphs ("reduce-overhead" would add
         # graphs), so the comparison isolates fusion.
         fwd = torch.compile(model.forward, mode="default", fullgraph=False)
+    pin = sdpa_pin(a.sdpa_backend)
+    if pin is not None:
+        unpinned = fwd
+
+        def fwd(*args, **kw):
+            with pin():
+                return unpinned(*args, **kw)
 
     # transformers 5.17's forward takes no cache_position: the StaticCache tracks its own
     # length (cache_utils.py StaticLayer.cumulative_length) and reset() rewinds it.
@@ -317,7 +425,8 @@ def mode_fusion(a):
         return statistics.median(per[2:] if len(per) > 4 else per)
 
     result = {"impl": attn_record(model, a.impl), "compile": bool(a.compile), "prompt_len": n,
-              "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend}
+              "decode_steps_per_run": steps, "cache": "StaticCache", "sdpa_backend": sdpa_backend,
+              "sdpa_backend_pin": a.sdpa_backend, "inductor_cache_dir": inductor_cache}
     try:
         with torch.inference_mode():
             t0 = time.perf_counter()
@@ -330,6 +439,24 @@ def mode_fusion(a):
         result["prefill_ms"], result["prefill_ms_spread"] = common.med_spread(pre)
         result["decode_step_ms"], result["decode_step_ms_spread"] = common.med_spread(dec)
         result["prefill_ms_runs"], result["decode_step_ms_runs"] = pre, dec
+        # One profiled prefill and one profiled decode step after the timed runs: the attention
+        # kernel each arm ran, and the fused kernels compile added.
+        from torch.profiler import ProfilerActivity, profile
+        with torch.inference_mode():
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                out = prefill()
+                torch.cuda.synchronize()
+            result["prefill_kernels"] = kernel_summary(prof.key_averages())
+            nxt = out.logits[:, -1:].argmax(-1)
+            for _ in range(3):
+                out = fwd(input_ids=nxt, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                nxt = out.logits[:, -1:].argmax(-1)
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                fwd(input_ids=nxt, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                torch.cuda.synchronize()
+            result["decode_kernels"] = kernel_summary(prof.key_averages())
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
         result["traceback"] = traceback.format_exc()[-4000:]
@@ -450,18 +577,21 @@ def worker_env():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["tokens", "memfree", "ablation", "fusion", "kernels"])
+    ap.add_argument("mode", choices=["tokens", "memfree", "ablation", "fusion", "kernels", "fits"])
+    ap.add_argument("--length", type=int, default=None, help="fits: the prompt length to try")
     ap.add_argument("--impl", default=None)
     ap.add_argument("--lengths", default="mini,4096,8192")
     ap.add_argument("--runs", type=int, default=common.RUNS)
     ap.add_argument("--compile", type=int, default=0)
     ap.add_argument("--decode-steps", type=int, default=32)
+    ap.add_argument("--sdpa-backend", choices=SDPA_BACKENDS, default=None,
+                    help="fusion: limit sdpa to one attention backend in both arms")
     ap.add_argument("--search", type=int, default=0,
                     help="ablation: find the out-of-memory prompt length to this many tokens")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     fn = {"tokens": mode_tokens, "memfree": mode_memfree, "ablation": mode_ablation,
-          "fusion": mode_fusion, "kernels": mode_kernels}[a.mode]
+          "fusion": mode_fusion, "kernels": mode_kernels, "fits": mode_fits}[a.mode]
     try:
         res = {"ok": True, **fn(a)}
     except Exception as e:
