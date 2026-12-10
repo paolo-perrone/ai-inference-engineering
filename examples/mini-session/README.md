@@ -46,7 +46,8 @@ python3 measure.py --serve Qwen/Qwen2.5-7B-Instruct --write-baseline
 ```
 
 This starts the engine twice, with CUDA graphs off and then on, and prefix caching off both
-times, so every run pays a full prefill. Each start gets one warm-up request and five timed
+times, so every run pays a full prefill. Both starts pass `--generation-config vllm`, so the
+model's own sampling defaults, such as Qwen2.5's 1.05 repetition penalty, stay out of the run. Each start gets one warm-up request and five timed
 ones, sent one at a time. It prints every run's time to first token and decode step, each
 setting's median and spread, and the ratio between the two settings. The run log in `runs/`
 names the card, the driver, and the CUDA and vLLM versions. `--write-baseline` adds the
