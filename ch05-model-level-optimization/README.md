@@ -8,4 +8,4 @@ change is recorded in `../appendix/`.
 
 ## Listings
 
-_Nothing yet. Code lands as the chapter is drafted._
+Every measured number in chapter 5 comes from one command in [`01_main-chapter-code/measure/`](01_main-chapter-code/measure/); its README lists each measurement, the machine it needs and what it writes, and `python run.py --list` prints the ids. Chapter 5 is still being drafted, so these runs come ahead of its text.

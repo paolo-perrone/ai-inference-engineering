@@ -6,6 +6,7 @@
   python run.py m01                    one measurement; writes results/m01.json
   python run.py all                    every id --list prints; one failure never stops the rest
   python run.py m01 --dry-run          print every command and check the config; no GPU needed
+  python run.py compare m02 --against ~/ch4-mine   your results/m02.json beside the book's; exit 1 past 15%
 
 Pins: vLLM 0.30.0, PyTorch 2.13.0, transformers 5.17.0, accelerate 1.16.0, llama.cpp v1.0.0,
 Qwen/Qwen2.5-7B-Instruct in bf16, greedy, the mini-session's first turn: 1,457 prompt tokens
@@ -537,6 +538,44 @@ def m07(ctx):
     return f
 
 
+
+# ------------------------------------------------------------------ compare, your run against the book's
+
+def numeric_leaves(obj, prefix=""):
+    """Every number under a results file's fields, keyed by its path."""
+    if isinstance(obj, bool):
+        return {}
+    if isinstance(obj, (int, float)):
+        return {prefix: float(obj)}
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out.update(numeric_leaves(v, f"{prefix}.{k}" if prefix else str(k)))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out.update(numeric_leaves(v, f"{prefix}[{i}]"))
+    return out
+
+
+def compare(mid, mine_dir, tolerance=0.15, book_dir=None):
+    """Print the book's values beside yours; return how many differ by more than the tolerance."""
+    book_dir = pathlib.Path(book_dir or HERE / "results")
+    book = numeric_leaves(json.loads((book_dir / f"{mid}.json").read_text())["fields"])
+    mine = numeric_leaves(json.loads((pathlib.Path(mine_dir) / f"{mid}.json").read_text())["fields"])
+    off = 0
+    print(f"{mid}: the book's run against yours, tolerance {tolerance:.0%}")
+    for key in sorted(book):
+        b, m = book[key], mine.get(key)
+        if m is None:
+            print(f"  {key:45s} book {b:>12g}  yours   missing")
+            off += 1
+            continue
+        ratio = m / b if b else float("inf") if m else 1.0
+        flag = "" if abs(ratio - 1) <= tolerance else "  <- off"
+        off += bool(flag)
+        print(f"  {key:45s} book {b:>12g}  yours {m:>12g}  x{ratio:.2f}{flag}")
+    return off
+
 # ------------------------------------------------------------------ m04, tokens per dollar
 
 def m04(ctx):
@@ -547,6 +586,9 @@ def m04(ctx):
     return {"kind": "derived", "decode_step_ms": step, "usd_per_hour": usd,
             "tokens_per_second": round(1000 / step, 2),
             "output_tokens_per_dollar": round(common.tokens_per_dollar(step, usd)),
+            "usd_per_hour_runpod_2026_12_07": common.BOOK["l4_usd_per_hour_runpod"],
+            "output_tokens_per_dollar_runpod": round(common.tokens_per_dollar(
+                step, common.BOOK["l4_usd_per_hour_runpod"])),
             "inputs_from": "chapter 2's L4 run, recorded in examples/mini-session/baseline.json on "
                            "the main branch (commit 7fe31fa), and chapter 2's rental price"}
 
@@ -728,7 +770,17 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--machine", default="l4", choices=MACHINES)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--against", metavar="DIR",
+                    help="with compare: the folder holding your results, for example $CH4_RESULTS")
+    ap.add_argument("--tolerance", type=float, default=0.15,
+                    help="with compare: the largest ratio gap that still counts as a match")
+    ap.add_argument("compare_id", nargs="?", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.what == "compare":
+        if not (a.compare_id and a.against):
+            print("usage: run.py compare <id> --against <your results folder>", file=sys.stderr)
+            return 2
+        return 1 if compare(a.compare_id, a.against, a.tolerance) else 0
     if a.list:
         print("\n".join(ids_for(a.machine)))
         return 0

@@ -10,6 +10,7 @@ python run.py m01                     # writes results/m01.json, over the book's
 python run.py all --machine l4        # every L4 id; one failure is recorded and the rest run
 python run.py all --dry-run --machine amd   # no GPU: prints every command and checks the config
 python test_run.py                    # parser and contract tests, no GPU
+python run.py compare m02 --against ~/ch4-mine   # your run beside the book's; exit 1 past 15 percent
 ```
 
 Each `results/<id>.json` holds the measured values under `fields`, medians of 5 runs with their
@@ -32,7 +33,7 @@ Minutes are estimates for a first run, model already downloaded, not measurement
 
 | Id | What it measures | Machine | Est. min |
 |---|---|---|---|
-| m04 | Output tokens per dollar on the L4 at a batch of one, from chapter 2's measured 56.77 ms step and 0.71 dollars an hour | none | 0 |
+| m04 | Output tokens per dollar on the L4 at a batch of one, from chapter 2's measured 56.77 ms step, at chapter 2's 0.71 dollars an hour (89,315) and at the 0.69 Runpod listed on 2026-12-07, the price chapter 4 prints (91,904) | none | 0 |
 | m01 | The offload ablation. Host memory bandwidth (a STREAM-style triad at 2 and 4 threads and at all threads) and host-to-GPU bandwidth (pinned and pageable). Then llama.cpp's decode step with 0, 7 and 14 of 28 layers in host memory, each at 2 and at 4 CPU threads, and the thread verdict. Then the same 3 splits in transformers, where accelerate copies CPU-mapped layers to the GPU every pass | rented L4, more than 16 GB of host memory | 45 |
 | m03 | TTFT and decode step at the default power limit, 50 W and the card's minimum, with the SM clock, memory clock, power draw and applied limit sampled every 0.5 s. Each cap is read back after it is set, a cap the card did not apply is recorded as that cap's error, and the limit the card had before the run is restored. A machine whose driver prints no power limit records `unsupported` | rented L4 with root (the DGX Spark's driver prints no power limit; m07 is its version) | 10 |
 | m02 | Chapter 2's command on a DGX Spark: decode step, TTFT, the bandwidth the step reaches as a share of 273 GB/s, and the prefill TFLOPS its TTFT implies, since NVIDIA prints no dense bf16 rate for the Spark | DGX Spark | 15 |

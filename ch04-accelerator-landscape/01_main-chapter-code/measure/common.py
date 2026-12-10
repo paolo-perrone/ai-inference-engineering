@@ -41,6 +41,7 @@ BOOK = {
     "l4_hbm_gb_per_s": 300.0,        # NVIDIA L4 product page
     "l4_dense_bf16_tflops": 121.0,   # NVIDIA L4 product page
     "l4_usd_per_hour": 0.71,         # ch2's rental price
+    "l4_usd_per_hour_runpod": 0.69,  # Runpod secure cloud, read 2026-12-07; the price chapter 4 prints
     "l4_decode_step_ms_measured": 56.77,  # ch2's L4 run, recorded in baseline.json (commit 7fe31fa)
     "l4_ttft_s_measured": 0.394,     # ch2's L4 run, recorded in baseline.json (commit 7fe31fa)
     "spark_gb_per_s": 273.0,         # NVIDIA DGX Spark product page, "Memory Bandwidth: 273 GB/s"

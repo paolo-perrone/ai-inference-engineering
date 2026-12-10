@@ -265,5 +265,18 @@ class ClockLock(unittest.TestCase):
         self.assertEqual(run.SM_LOCKS_MHZ[0], None)   # the driver's own clock is measured first
 
 
+class Compare(unittest.TestCase):
+    def test_book_against_itself_matches_and_a_drift_is_caught(self):
+        import tempfile, shutil
+        book = HERE / "results"
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(book / "m02.json", d)
+            self.assertEqual(run.compare("m02", d), 0)
+            data = json.loads((pathlib.Path(d) / "m02.json").read_text())
+            data["fields"]["decode_step_ms"] *= 1.5
+            (pathlib.Path(d) / "m02.json").write_text(json.dumps(data))
+            self.assertEqual(run.compare("m02", d), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

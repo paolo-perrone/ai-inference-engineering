@@ -19,3 +19,24 @@ jobs:
         run: cd examples/mini-session && python3 measure.py --self-test
       - name: Unit tests
         run: cd examples/mini-session && python3 -m unittest -v test_measure
+
+  chapter-measurements:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        chapter: [ch03-forward-pass-and-kernels, ch04-accelerator-landscape]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Parser and contract tests, no GPU
+        run: cd ${{ matrix.chapter }}/01_main-chapter-code/measure && python3 -m unittest -v test_run
+      - name: Every dry run prints its commands
+        run: |
+          cd ${{ matrix.chapter }}/01_main-chapter-code/measure
+          if python3 run.py --help | grep -q -- --machine; then
+            for m in l4 spark amd none; do python3 run.py all --dry-run --machine $m > /dev/null; done
+          else
+            python3 run.py all --dry-run > /dev/null
+          fi

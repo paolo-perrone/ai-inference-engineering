@@ -4,7 +4,7 @@
 
 Companion repository for the book, published by [Manning](https://www.manning.com/).
 
-> **Status, 2026-12-10.** Chapters 1 to 4 are drafted, and chapters 1 to 3 are with Manning for review. On `main`, the one runnable piece is the [mini session](examples/mini-session/), the fixture every chapter measures against: its cost model runs on any machine, and its `--serve` mode was measured on an NVIDIA L4 under vLLM 0.30.0 for chapter 2 (`examples/mini-session/baseline.json`). Chapter 4's measurements (an L4, an AMD Instinct MI350X and an NVIDIA DGX Spark) live on the branch [`measure-first-ch04`](https://github.com/paolo-perrone/ai-inference-engineering/tree/measure-first-ch04/ch04-accelerator-landscape) until they merge. The chapter folders below hold only their READMEs so far; chapters 5 to 12 have no runnable code yet.
+> **Status, 2026-12-10.** Chapters 1 to 4 are drafted, and chapters 1 to 3 are with Manning for review. Runnable today: the [mini session](examples/mini-session/), the fixture every chapter measures against (its cost model runs on any machine; its `--serve` mode was measured on an NVIDIA L4 under vLLM 0.30.0 for chapter 2), chapter 3's measurements on an L4, and chapter 4's on an L4, an AMD Instinct MI350X and an NVIDIA DGX Spark, each folder with the committed results its chapter prints. Chapters 5 to 7 have measurement code ahead of their drafts; chapters 8 to 12 have no code yet.
 
 ## Run it in one minute
 
