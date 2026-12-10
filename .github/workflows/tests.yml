@@ -1,0 +1,21 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  mini-session:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cost model runs and prints its table
+        run: cd examples/mini-session && python3 measure.py --table
+      - name: Self-test
+        run: cd examples/mini-session && python3 measure.py --self-test
+      - name: Unit tests
+        run: cd examples/mini-session && python3 -m unittest -v test_measure

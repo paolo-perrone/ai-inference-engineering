@@ -4,6 +4,32 @@
 
 Companion repository for the book, published by [Manning](https://www.manning.com/).
 
+> **Status, 2026-12-10.** Chapters 1 to 4 are drafted, and chapters 1 to 3 are with Manning for review. On `main`, the one runnable piece is the [mini session](examples/mini-session/), the fixture every chapter measures against: its cost model runs on any machine, and its `--serve` mode was measured on an NVIDIA L4 under vLLM 0.30.0 for chapter 2 (`examples/mini-session/baseline.json`). Chapter 4's measurements (an L4, an AMD Instinct MI350X and an NVIDIA DGX Spark) live on the branch [`measure-first-ch04`](https://github.com/paolo-perrone/ai-inference-engineering/tree/measure-first-ch04/ch04-accelerator-landscape) until they merge. The chapter folders below hold only their READMEs so far; chapters 5 to 12 have no runnable code yet.
+
+## Run it in one minute
+
+No GPU needed for the first run:
+
+```bash
+git clone https://github.com/paolo-perrone/ai-inference-engineering
+cd ai-inference-engineering/examples/mini-session
+python3 measure.py --table
+```
+
+It prints what one 4-turn coding-agent task costs at API prices, and how that cost splits between prefill and decode:
+
+```
+naive run, prices for qwen2.5-7b: $0.20/M prompt, $0.80/M completion
+turn  prompt  completion  cost_usd
+   1    1457         180  0.000435
+   2    1638         180  0.000472
+   3    1819         180  0.000508
+   4    2000         180  0.000544
+cost per completed task: $0.001959 (prefill 70.6%, decode 29.4%)
+```
+
+On a GPU with vLLM 0.30.0 installed, `python3 measure.py --serve Qwen/Qwen2.5-7B-Instruct --write-baseline` times the first turn's decode step and time to first token, the 2 numbers chapters 2 to 4 compare every machine against.
+
 ---
 
 ## The box nobody opened
