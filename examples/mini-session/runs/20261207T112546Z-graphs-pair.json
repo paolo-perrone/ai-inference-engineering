@@ -1,0 +1,133 @@
+{
+  "started_utc": "20261207T112546Z",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "settings": {
+    "graphs_off": {
+      "server_command": [
+        "/home/paoloap/aie/venv/bin/vllm",
+        "serve",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "33797",
+        "--no-enable-prefix-caching",
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"NONE\"}",
+        "--generation-config",
+        "vllm",
+        "--kv-cache-memory-bytes",
+        "8589934592"
+      ],
+      "per_run": [
+        {
+          "ttft_s": 0.2571,
+          "decode_step_ms": 72.165,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2587,
+          "decode_step_ms": 72.244,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2601,
+          "decode_step_ms": 72.289,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2621,
+          "decode_step_ms": 72.359,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2617,
+          "decode_step_ms": 72.354,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        }
+      ],
+      "runs": 5,
+      "decode_step_ms": 72.29,
+      "decode_step_spread_ms": 0.19,
+      "ttft_s": 0.26,
+      "ttft_spread_s": 0.005
+    },
+    "graphs_on": {
+      "server_command": [
+        "/home/paoloap/aie/venv/bin/vllm",
+        "serve",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "48963",
+        "--no-enable-prefix-caching",
+        "--generation-config",
+        "vllm",
+        "--kv-cache-memory-bytes",
+        "8589934592"
+      ],
+      "per_run": [
+        {
+          "ttft_s": 0.2636,
+          "decode_step_ms": 71.75,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2634,
+          "decode_step_ms": 71.783,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.264,
+          "decode_step_ms": 71.788,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2631,
+          "decode_step_ms": 71.878,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        },
+        {
+          "ttft_s": 0.2614,
+          "decode_step_ms": 71.873,
+          "completion_tokens": 180,
+          "engine_prompt_tokens": 1438
+        }
+      ],
+      "runs": 5,
+      "decode_step_ms": 71.79,
+      "decode_step_spread_ms": 0.13,
+      "ttft_s": 0.263,
+      "ttft_spread_s": 0.003
+    }
+  },
+  "environment": {
+    "gpus": [
+      {
+        "name": "NVIDIA GB10",
+        "driver": "580.196.07"
+      }
+    ],
+    "cuda_supported_by_driver": "13.0",
+    "cuda_runtime": "13.0",
+    "vllm": "0.30.0",
+    "python": "3.12.3",
+    "sources": {
+      "gpus": "nvidia-smi",
+      "cuda_supported_by_driver": "nvidia-smi header",
+      "cuda_runtime": "torch.version.cuda in vLLM's interpreter",
+      "vllm": "the server's /version"
+    }
+  },
+  "graphs_off_over_on": 1.007
+}

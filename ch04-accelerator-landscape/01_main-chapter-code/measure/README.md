@@ -6,7 +6,7 @@ subcommand per measurement, one result file each:
 ```
 python run.py --list                  # the ids for a rented NVIDIA L4, in run order
 python run.py --list --machine spark  # the ids for another machine: l4, spark, amd, api, none
-python run.py m01                     # writes results/m01.json
+python run.py m01                     # writes results/m01.json, over the book's run
 python run.py all --machine l4        # every L4 id; one failure is recorded and the rest run
 python run.py all --dry-run --machine amd   # no GPU: prints every command and checks the config
 python test_run.py                    # parser and contract tests, no GPU
@@ -17,6 +17,8 @@ spread (max minus min), every command that ran, and a run log: the accelerator a
 (nvidia-smi or rocm-smi), the CPU model, cores and host memory, and the vLLM, PyTorch,
 transformers and accelerate versions. A failed or incomplete measurement still writes its file,
 with `error` or `missing_fields` saying what is missing.
+
+**Your run overwrites the book's.** `results/` holds the runs chapter 4 prints. Set `CH4_RESULTS=~/ch4-mine` before running to write yours elsewhere and keep both, then compare the two files' `fields`.
 
 Pins: vLLM 0.30.0, PyTorch 2.13.0, transformers 5.17.0, accelerate 1.16.0, llama.cpp v1.0.0,
 `Qwen/Qwen2.5-7B-Instruct` in bf16, greedy, the mini-session's first turn (1,457 prompt tokens
@@ -32,17 +34,19 @@ Minutes are estimates for a first run, model already downloaded, not measurement
 |---|---|---|---|
 | m04 | Output tokens per dollar on the L4 at a batch of one, from chapter 2's measured 56.77 ms step and 0.71 dollars an hour | none | 0 |
 | m01 | The offload ablation. Host memory bandwidth (a STREAM-style triad at 2 and 4 threads and at all threads) and host-to-GPU bandwidth (pinned and pageable). Then llama.cpp's decode step with 0, 7 and 14 of 28 layers in host memory, each at 2 and at 4 CPU threads, and the thread verdict. Then the same 3 splits in transformers, where accelerate copies CPU-mapped layers to the GPU every pass | rented L4, more than 16 GB of host memory | 45 |
-| m03 | TTFT and decode step at the default power limit, 50 W and the card's minimum, with the SM clock, memory clock, power draw and applied limit sampled every 0.5 s. Each cap is read back after it is set, a cap the card did not apply is recorded as that cap's error, and the limit the card had before the run is restored. A machine whose driver prints no power limit records `unsupported` | rented L4 with root, or a DGX Spark (`--machine spark`) | 10 |
+| m03 | TTFT and decode step at the default power limit, 50 W and the card's minimum, with the SM clock, memory clock, power draw and applied limit sampled every 0.5 s. Each cap is read back after it is set, a cap the card did not apply is recorded as that cap's error, and the limit the card had before the run is restored. A machine whose driver prints no power limit records `unsupported` | rented L4 with root (the DGX Spark's driver prints no power limit; m07 is its version) | 10 |
 | m02 | Chapter 2's command on a DGX Spark: decode step, TTFT, the bandwidth the step reaches as a share of 273 GB/s, and the prefill TFLOPS its TTFT implies, since NVIDIA prints no dense bf16 rate for the Spark | DGX Spark | 15 |
-| m05 | The fixture under vLLM 0.30.0 on ROCm twice: default flags with every inherited `VLLM_ROCM_USE_AITER*` variable cleared, then `VLLM_ROCM_USE_AITER=1` with AITER's linear, Triton GEMM and RMSNorm kernels switched off and `--attention-backend ROCM_AITER_FA`, so the 2 runs differ in attention only; the startup log line naming each run's backend, and every `VLLM_*` variable in effect | rented MI300X or MI355X | 25 |
+| m05 | The fixture under vLLM 0.30.0 on ROCm twice: default flags with every inherited `VLLM_ROCM_USE_AITER*` variable cleared, then `VLLM_ROCM_USE_AITER=1` with AITER's linear, Triton GEMM and RMSNorm kernels switched off and `--attention-backend ROCM_AITER_FA`, so the 2 runs differ in attention only. Each run times the mini-session's prompt and a 32,000-token prompt, where the 2 backends split by 1.49 times in TTFT. It records the startup log line naming each run's backend and every `VLLM_*` variable in effect. `results/m05-2026-11-27.json` is the earlier, identical run the chapter compares the decode step against | rented AMD Instinct MI350X (gfx950), in the container `vllm/vllm-openai-rocm:v0.30.0` | 25 |
 | m06 | One 180-token answer from Groq's and Cerebras's APIs, timed from outside: TTFT and the step per token | API keys in `GROQ_API_KEY` and `CEREBRAS_API_KEY`, the model in `CH4_GROQ_MODEL` and `CH4_CEREBRAS_MODEL` | 2 |
 | m07 | The mini-session's 2 phases under a locked SM clock: TTFT and decode step at the driver's own clock, then with the SM clock locked at 1,800, 1,400, 1,000 and 600 MHz (`nvidia-smi -lgc`), the SM clock and power draw sampled every 0.5 s, and the driver's clock restored (`nvidia-smi -rgc`). A power cap acts by lowering the SM clock, and the DGX Spark's driver prints no power limit, so the lock sets that lever directly. A lock the clock did not follow is recorded as that lock's error. Needs `sudo -v` first in the same terminal | DGX Spark (`--machine spark`) | 12 |
 
 A failed arm, cap or provider is recorded in its own entry and the others still run, and a measurement with any entry missing is marked incomplete.
 
 `run.py --list` prints the L4 ids, so `examples/colab/run_all.py` runs m04, m01 and m03 in the
-same rented L4 session as the other chapters. m02, m05 and m06 run on their own machines with
-`--machine spark`, `--machine amd` and `--machine api`.
+same rented L4 session as the other chapters. m02 and m07 run on a DGX Spark with `--machine spark`,
+m05 with `--machine amd` and m06 with `--machine api`. On an Arm host such as the Spark, every vLLM start adds
+`--kv-cache-memory-bytes 8589934592` (8 GiB), because vLLM's default 92 percent share would also
+claim the memory the CPU and the operating system use.
 
 ## What each flag does, read from the source
 

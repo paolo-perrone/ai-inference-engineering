@@ -14,10 +14,11 @@ accelerator, its driver, the CPU and host memory, and the exact commands.
 
   m01  the offload ablation, llama.cpp and transformers          rented L4, host RAM > 16 GB
   m02  the fixture on a DGX Spark, chapter 2's command           DGX Spark
-  m03  the 2 phases under a power cap, swept down from default   rented L4 (root) or DGX Spark
+  m03  the 2 phases under a power cap, swept down from default   rented L4 with root
   m04  output tokens per dollar on the L4, derived               no machine
-  m05  the fixture on an AMD Instinct card, 2 attention backends  rented MI300X or MI355X
+  m05  the fixture on an AMD Instinct card, 2 attention backends  rented MI350X (the book's run)
   m06  one 180-token answer timed from Groq and Cerebras APIs    API keys; optional exercise
+  m07  the 2 phases under a locked SM clock                       DGX Spark (sudo)
 """
 import argparse
 import json
@@ -309,11 +310,13 @@ def m01(ctx):
 
 def m02(ctx):
     if ctx.dry:
-        ctx.note([sys.executable, str(common.MINI / "measure.py"), "--serve", common.MODEL,
-                  "--serve-args=--generation-config vllm"], "chapter 2's command, graphs off then on")
+        extra = unified_memory_flags()
+        ctx.note([sys.executable, str(common.MINI / "measure.py"), "--serve", common.MODEL]
+                 + (["--serve-args", " ".join(extra)] if extra else []),
+                 "chapter 2's command, graphs off then on")
         return None
     try:
-        r = mini.graphs_pair(common.MODEL, common.RUNS, extra=["--generation-config", "vllm"] + unified_memory_flags())
+        r = mini.graphs_pair(common.MODEL, common.RUNS, extra=unified_memory_flags())   # measure.py adds --generation-config vllm
     except SystemExit as e:
         raise RuntimeError(str(e)) from None
     on = r["settings"]["graphs_on"]
@@ -389,7 +392,7 @@ class Sampler(threading.Thread):
 
 def m03(ctx):
     if ctx.dry:
-        engine(ctx, SERVE_FLAGS, "powercap")
+        engine(ctx, SERVE_FLAGS + unified_memory_flags(), "powercap")
         for c in POWER_CAPS:
             ctx.note(f"nvidia-smi -pl <{c}>, then read power.limit back", "power limit")
             steps(ctx, "<url>", f"at {c}")
@@ -485,7 +488,7 @@ def lock_key(mhz):
 
 def m07(ctx):
     if ctx.dry:
-        engine(ctx, SERVE_FLAGS, "clocklock")
+        engine(ctx, SERVE_FLAGS + unified_memory_flags(), "clocklock")
         for mhz in SM_LOCKS_MHZ:
             ctx.note(clock_cmd(mhz), "SM clock")
             steps(ctx, "<url>", "at " + ("the driver's clock" if mhz is None else f"{mhz} MHz"))
@@ -656,7 +659,7 @@ MEASUREMENTS = [
     ("m01", m01, "The offload ablation: 0, 7 and 14 layers in host memory", "l4", 45,
      ["host_triad_gb_per_s", "h2d_gb_per_s", "llama_decode_step", "thread_verdict",
       "predicted_step_ms", "hf_decode_step_ms"]),
-    ("m03", m03, "The 2 phases under a power cap", ("l4", "spark"), 10,
+    ("m03", m03, "The 2 phases under a power cap", "l4", 10,
      ["limits_w", "caps", "caps_measured"]),
     ("m02", m02, "The fixture on a DGX Spark", "spark", 15,
      ["decode_step_ms", "ttft_s", "share_of_273_gb_per_s", "prefill_tflops_implied"]),

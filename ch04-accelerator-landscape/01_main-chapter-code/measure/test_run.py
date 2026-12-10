@@ -235,7 +235,7 @@ class Contract(unittest.TestCase):
     def test_ids_and_machines(self):
         self.assertEqual(sorted(run.BY_ID), [f"m{i:02d}" for i in range(1, 8)])
         self.assertEqual(run.ids_for("l4"), ["m04", "m01", "m03"])
-        self.assertEqual(run.ids_for("spark"), ["m03", "m02", "m07"])
+        self.assertEqual(run.ids_for("spark"), ["m02", "m07"])   # m03 only records "unsupported" on the Spark; m07 is its version
         self.assertEqual(run.dry_checks(), [])
 
     def test_dry_run_every_id(self):
