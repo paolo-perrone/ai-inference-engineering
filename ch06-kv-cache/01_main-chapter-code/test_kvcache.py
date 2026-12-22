@@ -13,7 +13,8 @@ import kvcache as kc  # noqa: E402
 from kv_size import bytes_per_token, load_config  # noqa: E402
 
 CFG = load_config(str(HERE / "configs" / "Qwen2.5-7B-Instruct.json"))
-POOL = kc.ESTIMATED_POOL_BYTES          # 5.0 GB, section 6.3's estimate
+POOL = kc.POOL_BYTES                    # 95,120 tokens, section 6.3's bf16 start
+BIG = kc.FP8_WEIGHTS_POOL_BYTES         # 206,704 tokens, section 6.6's FP8 weights
 
 
 class Sizing(unittest.TestCase):
@@ -32,43 +33,30 @@ class Sizing(unittest.TestCase):
 
 
 class Pool(unittest.TestCase):
-    def test_concurrency_line_is_tokens_over_limit(self):   # section 6.3: 87,000 tokens, 2.7x
-        c = kc.PagedKVCache(POOL, 57_344)
-        self.assertAlmostEqual(c.tokens, 87_000, delta=300)
-        self.assertEqual(c.concurrency_line(32_768),
-                         f"GPU KV cache size: {c.tokens:,} tokens, Maximum concurrency for "
-                         f"32,768 tokens per request: {c.tokens / 32_768:.2f}x")
-        self.assertAlmostEqual(c.tokens / 32_768, 2.7, delta=0.1)
+    def test_concurrency_line_is_the_startup_logs(self):   # section 6.3: 95,120 tokens, 2.90x
+        self.assertEqual(kc.PagedKVCache(POOL, 57_344).concurrency_line(32_768),
+                         "GPU KV cache size: 95,120 tokens, Maximum concurrency for "
+                         "32,768 tokens per request: 2.90x")
 
-    def test_fp8_doubles_the_count(self):                # section 6.3: exactly 1 at 131,072
-        bf16 = kc.PagedKVCache(POOL, 57_344)
-        fp8 = kc.PagedKVCache(POOL, 28_672)
-        self.assertLess(bf16.tokens / 131_072, 1)
-        self.assertGreaterEqual(fp8.tokens / 131_072, 1)
-        self.assertLess(fp8.tokens / 131_072, 2)
+    def test_fp8_weights_pool_holds_one_128k_session(self):   # section 6.6: 206,704 tokens, 1.58x
+        self.assertEqual(kc.PagedKVCache(BIG, 57_344).concurrency_line(131_072),
+                         "GPU KV cache size: 206,704 tokens, Maximum concurrency for "
+                         "131,072 tokens per request: 1.58x")
 
 
 class Paging(unittest.TestCase):
-    def test_mini_session_holds_103_blocks(self):        # section 6.4: 92 at prefill, 103 after decode
-        c = kc.PagedKVCache(POOL, 57_344)
-        r = kc.Request("s")
-        self.assertTrue(c.admit(r, kc.repo_tokens(kc.PROMPT)))
-        self.assertEqual(c.blocks_of(r), 92)
-        self.assertTrue(c.decode(r, kc.ANSWER))
-        self.assertEqual(c.blocks_of(r), 103)
-        self.assertEqual(c.empty_slots(r), 11)
-
-    def test_slab_fits_two_and_paging_about_fifty(self):   # section 6.4
-        slab = kc.SlabAllocator(POOL, 57_344, 32_768)
-        self.assertEqual(slab.slabs, 2)
-        c = kc.PagedKVCache(POOL, 57_344)
-        n = 0
+    def _fill(self):
+        c, n = kc.PagedKVCache(POOL, 57_344), 0
         while True:
             r = kc.Request(str(n))
-            if not c.admit(r, kc.repo_tokens(kc.PROMPT, seed=n + 1)) or not c.decode(r, kc.ANSWER):
-                break
-            n += 1
-        self.assertTrue(48 <= n <= 58, n)
+            if not c.admit(r, kc.repo_tokens(kc.LAST_PROMPT, seed=n + 1)) or not c.decode(r, kc.ANSWER):
+                return c, n
+            n, self.last = n + 1, r
+
+    def test_slab_fits_2_and_paging_43(self):            # section 6.4: 137 blocks, 12 empty slots
+        self.assertEqual(kc.SlabAllocator(POOL, 57_344, 32_768).slabs, 2)
+        c, n = self._fill()
+        self.assertEqual((n, c.blocks_of(self.last), c.empty_slots(self.last)), (43, 137, 12))
 
     def test_admission_refuses_without_holding(self):    # section 6.4: no slab one layer up
         c = kc.PagedKVCache(10 * 917_504, 57_344)        # ten blocks
@@ -111,20 +99,14 @@ class PrefixCaching(unittest.TestCase):
         c.admit(t2, [2] + repo)
         self.assertEqual(t2.hit_tokens, 0)
 
-    def test_shared_repository_holds_four_to_nine(self):   # section 6.3: 4 to 9 at 120k + 8k
-        c = kc.PagedKVCache(POOL, 28_672)
-        repo = kc.repo_tokens(120_000)
-        n = 0
-        while True:
-            r = kc.Request(str(n))
-            prompt = repo + kc.repo_tokens(8_000, seed=n + 2) + [5] * 50
-            if not c.admit(r, prompt) or not c.decode(r, kc.ANSWER):
-                break
+    def test_shared_repository_holds_full_tails_by_division(self):   # section 6.3: 10 full tails
+        c, n = kc.PagedKVCache(BIG, 57_344), 0
+        while c.admit(kc.Request(str(n)), kc.repo_tokens(120_000) + kc.repo_tokens(8_000, seed=n + 2)):
             n += 1
-        self.assertTrue(4 <= n <= 9, n)
+        self.assertEqual(n, 10)
 
-    def test_lru_eviction_breaks_the_chain(self):        # section 6.5: the second agent evicts
-        c = kc.PagedKVCache(POOL, 28_672)
+    def test_second_agent_overwrites_the_tail_first(self):   # section 6.5: the front survives
+        c = kc.PagedKVCache(BIG, 57_344)
         a = kc.Request("a")
         c.admit(a, kc.repo_tokens(120_000, seed=1))
         c.free(a)
@@ -134,7 +116,7 @@ class PrefixCaching(unittest.TestCase):
         c.free(b)
         a2 = kc.Request("a2")
         c.admit(a2, kc.repo_tokens(120_000, seed=1))
-        self.assertEqual(a2.hit_tokens, 0)
+        self.assertEqual(a2.hit_tokens, 206_704 - 120_000)
 
     def test_freed_blocks_keep_their_hash_until_reused(self):
         c = kc.PagedKVCache(POOL, 57_344)

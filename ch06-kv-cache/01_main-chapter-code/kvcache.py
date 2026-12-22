@@ -16,7 +16,7 @@ vLLM v0.30.0's, as chapter 6 reads it; every number is Qwen2.5-7B's, from its co
   python3 kvcache.py evict        a second agent evicts the first one's prefix (section 6.5)
 
   --pool-gib 4.66                 the KV pool in GiB, the unit vLLM prints at startup as
-                                  "Available KV cache memory"; the default is the chapter's 5.0 GB estimate
+                                  "Available KV cache memory"; the default is the chapter's 5.08 GiB
   --from-results measure/results/m03.json   read the pool from the chapter's L4 measurement instead
 
 Standard library only. The whole file runs in under a second on a laptop.
@@ -35,7 +35,8 @@ from kv_size import bytes_per_token, load_config  # noqa: E402
 
 BLOCK = 16                  # tokens per block, vLLM's default (section 6.4)
 GIB = 1024 ** 3
-ESTIMATED_POOL_BYTES = 5_000_000_000   # section 6.3: "near 4.5 to 5.5 GB"; your startup log replaces it
+POOL_BYTES = 95_120 * 57_344           # section 6.3: the bf16 start at 32,768 tokens, 5.08 GiB
+FP8_WEIGHTS_POOL_BYTES = 206_704 * 57_344   # section 6.6: FP8 weights, bf16 cache, at 131,072
 
 # The mini-session, from examples/mini-session/baseline.json: a 1,457-token prompt and a
 # 180-token answer per turn; turn two carries turn one's answer plus a one-token question.
@@ -43,6 +44,8 @@ BASELINE = json.load(open(HERE.parents[1] / "examples" / "mini-session" / "basel
 PROMPT = BASELINE["context_tokens"]                          # 1,457
 ANSWER = BASELINE["per_turn"][0]["completion_tokens"]        # 180
 TURN_TWO_PROMPT = BASELINE["per_turn"][1]["prompt_tokens"]   # 1,638
+LAST_PROMPT = BASELINE["per_turn"][-1]["prompt_tokens"]      # 2,000, turn 4
+SESSION = LAST_PROMPT + ANSWER                               # 2,180, the session's peak
 
 
 # ------------------------------------------------------------------ the cache
@@ -149,21 +152,23 @@ class PagedKVCache:
     def append(self, req, tokens):
         """allocate_slots: the new tokens over the block size, rounded up, from the free queue."""
         bs = self.block_size
-        have = len(req.block_table) * bs - len(req.tokens)      # empty slots in the last block
-        need = max(0, math.ceil((len(tokens) - have) / bs))
+        held = len(req.block_table) * bs
+        empty = held - len(req.tokens)                          # slots left in the last block
+        need = max(0, math.ceil((len(tokens) - empty) / bs))
         if need > len(self.free_queue):
             return False
         for _ in range(need):
-            req.block_table.append(self._take_free_block().id)
+            block = self._take_free_block()
+            req.block_table.append(block.id)
         for t in tokens:
-            idx = len(req.tokens) // bs
-            b = self.blocks[req.block_table[idx]]
-            b.tokens.append(t)
+            i = len(req.tokens) // bs
+            block = self.blocks[req.block_table[i]]
+            block.tokens.append(t)
             req.tokens.append(t)
-            if len(b.tokens) == bs and self.prefix_caching and b.hash is None:
-                parent = self.blocks[req.block_table[idx - 1]].hash if idx else None
-                b.hash = self._hash(parent, b.tokens)
-                self.cached.setdefault(b.hash, b)
+            if self.prefix_caching and len(block.tokens) == bs and block.hash is None:
+                parent = self.blocks[req.block_table[i - 1]].hash if i else None
+                block.hash = self._hash(parent, block.tokens)
+                self.cached.setdefault(block.hash, block)
         return True
 
     def decode(self, req, n):
@@ -172,8 +177,9 @@ class PagedKVCache:
         return self.append(req, [base + i for i in range(n)])
 
     def free(self, req):
-        """The request ends. Its blocks keep their hashes and join the free queue's tail."""
-        for bid in req.block_table:
+        """The request ends. Its blocks keep their hashes and join the free queue's tail, the last
+        block first, so the front of a prompt is overwritten last (vLLM's order)."""
+        for bid in reversed(req.block_table):
             b = self.blocks[bid]
             b.ref_count -= 1
             if b.ref_count == 0:
@@ -226,14 +232,12 @@ def demo_pool(a, cfg):
               f"{c.num_blocks:,} blocks")
         for max_len in (4096, 32768, 131072):
             print("  " + c.concurrency_line(max_len))
-        session = PROMPT + ANSWER
-        print(f"  whole mini-sessions of {session:,} tokens that fit: {c.tokens // session}")
+        print(f"  whole mini-sessions of {SESSION:,} tokens that fit: {c.tokens // SESSION}")
     print("\nThe line never mentions the tensor cores. Memory caps the batch (section 6.3).")
 
 
 def demo_slab(a, cfg):
-    per = bytes_per_token(cfg, 2)
-    max_len = 32768
+    per, max_len = bytes_per_token(cfg, 2), 32768
     slab = SlabAllocator(a.pool_bytes, per, max_len)
     n_slab = 0
     while slab.admit():
@@ -242,19 +246,17 @@ def demo_slab(a, cfg):
     n_paged, last = 0, None
     while True:
         r = Request(f"s{n_paged}")
-        if not paged.admit(r, repo_tokens(PROMPT, seed=n_paged + 1)) or not paged.decode(r, ANSWER):
+        if not paged.admit(r, repo_tokens(LAST_PROMPT, seed=n_paged + 1)) or not paged.decode(r, ANSWER):
             break
         n_paged += 1
         last = r
-    waste_per = paged.empty_slots(last) * per
-    print(f"pool {gb(a.pool_bytes)}, bf16, every session {PROMPT:,} prompt + {ANSWER} generated tokens")
-    print(f"\nslab allocator, one {gb(slab.slab_bytes)} reservation per session at --max-model-len {max_len:,}:")
-    print(f"  sessions that fit: {n_slab}   each fills {(PROMPT + ANSWER) / max_len:.0%} of its slab")
-    print(f"\npaged allocator, {BLOCK}-token blocks handed out as the session grows:")
-    print(f"  sessions that fit: {n_paged}   blocks per session: {paged.blocks_of(last)}   "
-          f"empty slots in the last block: {paged.empty_slots(last)} ({waste_per / 1e6:.1f} MB)")
-    print(f"  tail waste across all {n_paged} sessions: {n_paged * waste_per / 1e6:.0f} MB, "
-          f"{n_paged * waste_per / a.pool_bytes:.1%} of the pool; pool usage {paged.usage:.1%}")
+    waste = n_paged * paged.empty_slots(last) * per
+    print(f"slab allocator, --max-model-len {max_len:,}:")
+    print(f"  sessions that fit: {n_slab}, each fills {SESSION / max_len:.0%} of its slab")
+    print(f"paged allocator, {BLOCK}-token blocks:")
+    print(f"  sessions that fit: {n_paged}, {paged.blocks_of(last)} blocks each, "
+          f"{paged.empty_slots(last)} empty slots")
+    print(f"  waste across all {n_paged} sessions: {waste / 1e6:.0f} MB, {waste / a.pool_bytes:.1%} of the pool")
 
 
 def demo_turns(a, cfg):
@@ -284,7 +286,6 @@ def demo_layout(a, cfg):
     per = bytes_per_token(cfg, 2)
     repo = repo_tokens(PROMPT)
     stamp_a, stamp_b = [777_001], [777_002]       # two different timestamps, one token each
-    print("the same repository prompt, laid out two ways, across two turns")
     for label, first, second in (
         ("timestamp first", stamp_a + repo, stamp_b + repo),
         ("timestamp last ", repo + stamp_a, repo + stamp_b),
@@ -295,20 +296,18 @@ def demo_layout(a, cfg):
         c.free(t1)
         t2 = Request("t2")
         c.admit(t2, second)
-        print(f"  {label}: turn two hits {t2.hit_tokens:,} tokens, prefills {t2.computed_tokens:,}")
-    print("\nA prefix matches from the first token or not at all: stable material first, "
-          "the per-turn part last.")
+        print(f"{label}: turn 2 hits {t2.hit_tokens:>5,} tokens, prefills {t2.computed_tokens:>5,}")
 
 
 def demo_shared(a, cfg):
-    per = bytes_per_token(cfg, 1)                 # fp8, the cache that fits 128k on the L4
+    per = bytes_per_token(cfg, 2)                 # the bf16 cache, on the FP8 weights' pool
     max_len = 131072
     prefix, tail, question = 120_000, 8_000, 50
     repo = repo_tokens(prefix)
-    print(f"fp8 cache, {per:,} bytes per token, one 120k repository, 8k tails, --max-model-len {max_len:,}")
-    print("  " + PagedKVCache(a.pool_bytes, per).concurrency_line(max_len))
+    print(f"FP8 weights, bf16 cache, {per:,} bytes per token, one 120k repository, 8k tails, --max-model-len {max_len:,}")
+    print("  " + PagedKVCache(FP8_WEIGHTS_POOL_BYTES, per).concurrency_line(max_len))
     for sharing in (False, True):
-        c = PagedKVCache(a.pool_bytes, per, prefix_caching=sharing)
+        c = PagedKVCache(FP8_WEIGHTS_POOL_BYTES, per, prefix_caching=sharing)
         live = []
         while True:
             r = Request(f"agent {len(live) + 1}")
@@ -328,10 +327,10 @@ def demo_shared(a, cfg):
 
 
 def demo_evict(a, cfg):
-    per = bytes_per_token(cfg, 1)
+    per = bytes_per_token(cfg, 2)
     repo_a, repo_b = repo_tokens(120_000, seed=1), repo_tokens(120_000, seed=2)
-    c = PagedKVCache(a.pool_bytes, per)
-    print("two coding agents on different repositories, fp8 cache, one L4")
+    c = PagedKVCache(FP8_WEIGHTS_POOL_BYTES, per)
+    print("two coding agents on different repositories, FP8 weights and a bf16 cache, one L4")
     a1 = Request("agent A, turn one")
     c.admit(a1, repo_a + [1] * 50)
     c.decode(a1, ANSWER)
@@ -376,8 +375,8 @@ def main(argv=None):
     elif a.pool_gib:
         a.pool_bytes, a.pool_source = int(a.pool_gib * GIB), "--pool-gib"
     else:
-        a.pool_bytes = ESTIMATED_POOL_BYTES
-        a.pool_source = "the chapter's estimate; pass --pool-gib from your own startup log"
+        a.pool_bytes = POOL_BYTES
+        a.pool_source = "the chapter's L4; pass --pool-gib from your own startup log"
     cfg = load_config(a.config)
     for name, fn in DEMOS:
         if a.demo and a.demo != name:
