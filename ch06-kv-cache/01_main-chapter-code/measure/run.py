@@ -429,7 +429,7 @@ def m09(a, log):
         return {}
     off, on = res["prefix_off"], res["prefix_on"]
     t1, t2 = on["turn_one_ttft_ms"]["median"], on["turn_two_ttft_ms"]["median"]
-    return {**res, "repo_prefix_tokens": prefix,
+    return {**res, "runs": a.runs, "repo_prefix_tokens": prefix,
             "corpus": {"root": str(root), "fingerprint": prompts.fingerprint(root, ["v1"])},
             "off_pair_ms": pair(off), "on_pair_ms": pair(on),
             "turn_two_off_ms": off["turn_two_ttft_ms"]["median"], "turn_two_on_ms": t2,
@@ -733,6 +733,40 @@ FUNCS = {k: globals()[k] for k in ORDER}
 
 # ------------------------------------------------------------------ driver
 
+def report_text(m09):
+    """The ablation as section 6.5 prints it: turn 1 and turn 2, prefix caching off, then on."""
+    env = m09["run_log"]["environment"]
+    rows = [f"{name:<10}{one / 1000:>14.2f} s{two / 1000:>12.2f} s"
+            for name, (one, two) in (("off", m09["off_pair_ms"]), ("on", m09["on_pair_ms"]))]
+    # October's m09.json predates the "runs" field, so the count is printed only when stored
+    count = f", median of {m09['runs']} runs" if m09.get("runs") else ""
+    return "\n".join([f"gpu     {env['gpus'][0]['name']}; vLLM {env['packages']['vllm']}, Qwen2.5-7B in bf16",
+                      f"prefix  {m09['repo_prefix_tokens']:,} shared tokens{count}",
+                      "prefix caching   turn 1 TTFT   turn 2 TTFT", *rows])
+
+
+def record_baseline(m09, path=None):
+    """Write turn 2's pair into the mini-session's baseline.json, beside earlier chapters' results."""
+    path = path or prompts.MINI / "baseline.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["chapter_6"] = {"prefix_tokens": m09["repo_prefix_tokens"],
+                         "turn_two_ttft_ms_prefix_off": m09["off_pair_ms"][1],
+                         "turn_two_ttft_ms_prefix_on": m09["on_pair_ms"][1],
+                         "run": m09["run_log"]["started_utc"]}
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def report():
+    m09 = engine.read_result("m09")
+    if not m09 or m09.get("status") != "ok":
+        print("results/m09.json is missing or not ok; run `python run.py m09` first")
+        return 1
+    print(report_text(m09))
+    print(f"recorded in {record_baseline(m09)}")
+    return 0
+
+
 def run_one(sub, a):
     print(f"== {sub}: {TITLES[sub]} (planning estimate {GPU_MINUTES[sub]} GPU-minutes)")
     if a.skip_existing and not a.dry_run:
@@ -765,7 +799,7 @@ def run_one(sub, a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("sub", nargs="?", help="a measurement id, or 'all'")
+    ap.add_argument("sub", nargs="?", help="a measurement id, 'all', or 'report'")
     ap.add_argument("--list", action="store_true", help="print the ids in GPU order and exit")
     ap.add_argument("--dry-run", action="store_true", help="print commands, check config, no GPU")
     ap.add_argument("--runs", type=int, default=5, help="timed runs per setting (median, spread)")
@@ -785,6 +819,8 @@ def main(argv=None):
     if not a.sub:
         ap.print_help()
         return 2
+    if a.sub == "report":
+        return report()
     subs = ORDER if a.sub == "all" else [a.sub]
     for s in subs:
         if s not in FUNCS:

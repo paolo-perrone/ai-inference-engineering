@@ -5,14 +5,16 @@ NVIDIA L4 with vLLM 0.30.0 and Qwen/Qwen2.5-7B-Instruct. Each measurement is a s
 of `run.py` and writes `results/<id>.json`: the measured values under named fields, timings
 as the median of five runs (after one discarded warm-up) with the spread, and a run log
 (GPU name, driver, CUDA, vLLM and PyTorch versions, total device memory, every command and
-flag). `fixtures.md` maps each `[FIXTURE: ...]` in the draft to its field.
+flag). `fixtures.md` records which field filled
+each placeholder of the first draft. `python run.py report` prints the prefix-caching table and
+writes turn 2's pair into the mini-session's `baseline.json`; it needs m09's result.
 
 ```
 run.py        the entry point: --list, one id, or all; --dry-run on every one
 vlog.py       parsers for vLLM 0.30.0's startup lines and /metrics, each citing its source line
 engine.py     starts vllm serve, keeps a refused start as a result, times streamed requests
 prompts.py    the long prompts, built deterministically from the installed vLLM source
-fixtures.md   every draft placeholder, its subcommand and its result field
+fixtures.md   the first draft's placeholders, each with its subcommand and result field
 test_run.py   parser, config, prompt and fake-engine tests; no GPU needed
 ```
 
@@ -26,7 +28,7 @@ any memory the notebook holds on the GPU comes out of vLLM's 92 percent.
 
 ```bash
 !git clone <companion repo> aie && cd aie && git checkout measure-first-ch06
-!pip install uv && uv pip install --system vllm==0.30.0 --torch-backend=auto
+!pip install uv && uv pip install --system vllm==0.30.0 --torch-backend=cu130
 %cd aie/ch06-kv-cache/01_main-chapter-code/measure
 !python run.py m01            # preflight: read preflight_warnings in results/m01.json first
 !python run.py all --dry-run  # every command, every prompt checked with the real tokenizer
@@ -157,6 +159,6 @@ python3 test_run.py
 ```
 
 Runs on a Mac with no GPU. Parser inputs are vLLM 0.30.0's format strings filled with
-synthetic values. The fixture check re-reads the chapter draft (path in `CH06_DRAFT`, which
-defaults to the author's vault) and fails if any placeholder has no row in `fixtures.md`;
-it skips when the draft is not on the machine.
+synthetic values. The draft check re-reads the chapter (path in `CH06_DRAFT`, which defaults
+to the author's vault) and fails if a `[FIXTURE: ...]` placeholder is left in it; it skips
+when the draft is not on the machine.

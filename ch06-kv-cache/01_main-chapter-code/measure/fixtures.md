@@ -1,9 +1,9 @@
 # Chapter 6 placeholders and the fields that fill them
 
-Every `[FIXTURE: ...]` in the chapter 6 draft (`ch6 - The KV cache.md`), quoted verbatim
-with its line number, mapped to the subcommand that measures it and the field in
-`results/<id>.json` that holds the value. `python3 test_run.py` re-reads the draft and fails
-if a placeholder is missing from this table or its line number has moved.
+Every `[FIXTURE: ...]` in the first chapter 6 draft, quoted verbatim with the line it sat on,
+mapped to the subcommand that measures it and the field in `results/<id>.json` that holds the
+value. All of them were filled by 2026-11-02 and the draft was rewritten on 2026-12-22, so
+the line numbers are history. The rewritten draft's sources are in its own claims.json.
 
 Paths use dots for nesting: `bf16_4096.max_concurrency` is `result["bf16_4096"]["max_concurrency"]`.
 

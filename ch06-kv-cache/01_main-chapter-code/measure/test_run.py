@@ -7,7 +7,7 @@ the parsing, never a result. The fake engine is a script named `vllm` on PATH th
 startup log and either exits (a refused start) or serves /health and /metrics.
 
   python3 test_run.py
-  CH06_DRAFT=/path/to/draft.md python3 test_run.py     check fixtures.md against a draft
+  CH06_DRAFT=/path/to/draft.md python3 test_run.py     check a draft for leftover placeholders
 """
 import argparse
 import contextlib
@@ -192,17 +192,29 @@ class Fixtures(unittest.TestCase):
         return [r for r in re.findall(r"^\| (\d+) \| (\[FIXTURE: [^\]]*\]) \| ([^|]+) \| (.+) \|$",
                                       text, re.M)]
 
-    def test_every_placeholder_mapped(self):
+    def test_no_placeholder_left_in_the_draft(self):
         if not DRAFT.exists():
             self.skipTest(f"draft not found at {DRAFT}; set CH06_DRAFT")
-        found = []
-        for n, line in enumerate(DRAFT.read_text(encoding="utf-8").splitlines(), 1):
-            found += [(str(n), m) for m in re.findall(r"\[FIXTURE: [^\]]*\]", line)]
-        mapped = [(n, p) for n, p, _, _ in self.rows()]
-        missing = [f for f in found if f not in mapped]
-        stale = [m for m in mapped if m not in found]
-        self.assertFalse(missing, f"placeholders in the draft with no row in fixtures.md: {missing}")
-        self.assertFalse(stale, f"rows in fixtures.md no longer in the draft: {stale}")
+        left = re.findall(r"\[FIXTURE[^\]]*\]", DRAFT.read_text(encoding="utf-8"))
+        self.assertFalse(left, f"placeholders left in the draft: {left}")
+
+    def test_report_prints_the_table_and_records_the_pair(self):
+        m09 = {"off_pair_ms": [12055.54, 12179.23], "on_pair_ms": [12052.59, 140.9], "runs": 5,
+               "repo_prefix_tokens": 32368,
+               "run_log": {"started_utc": "2026-10-28T05:07:36Z",
+                           "environment": {"gpus": [{"name": "NVIDIA L4"}], "packages": {"vllm": "0.30.0"}}}}
+        text = run.report_text(m09)
+        self.assertIn("off                12.06 s       12.18 s", text)
+        self.assertIn("on                 12.05 s        0.14 s", text)
+        self.assertIn("median of 5 runs", text)
+        del m09["runs"]                                  # a result written before 2026-12-22
+        self.assertNotIn("median", run.report_text(m09))
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "baseline.json"
+            p.write_text('{"ttft_s": 0.394}', encoding="utf-8")
+            data = json.loads(run.record_baseline(m09, p).read_text(encoding="utf-8"))
+        self.assertEqual(data["ttft_s"], 0.394)
+        self.assertEqual(data["chapter_6"]["turn_two_ttft_ms_prefix_on"], 140.9)
 
     def test_rows_name_real_subcommands_and_fields(self):
         src = "".join((HERE / f).read_text(encoding="utf-8") for f in ("run.py", "engine.py"))
