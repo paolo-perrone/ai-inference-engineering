@@ -208,5 +208,5 @@ python test_run.py
 ```
 
 No GPU, no network, no vLLM. Every sample log line is rendered from the format string vLLM
-0.30.0 prints it with. The fixture test reads the chapter draft from the author's vault, or
-from `$CH5_DRAFT`, and is skipped where neither exists.
+0.30.0 prints it with. The fixture test reads the chapter draft from
+`$CH5_DRAFT`, and is skipped when that is not set.

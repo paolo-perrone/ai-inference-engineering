@@ -31,10 +31,8 @@ import run  # noqa: E402
 import stream_client  # noqa: E402
 import vllm_session  # noqa: E402
 
-DRAFT = pathlib.Path(os.environ.get(
-    "CH3_DRAFT",
-    "/Users/paoloap/Desktop/🕹️/3 - Cash 🪙/1 - Earn 💰/1 - Syntax Studio 💎/🎯 Projects/"
-    "📕 Manning Book/📚 Chapters/ch03/ch3 - The forward pass and the kernels that run it.md"))
+# The chapter draft is private. Set CH3_DRAFT to its path to run the checks that read it.
+DRAFT = pathlib.Path(os.environ.get("CH3_DRAFT", "draft-path-not-set.md"))
 
 
 # ---------------------------------------------------------------- streaming chunks

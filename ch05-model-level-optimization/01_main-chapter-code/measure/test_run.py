@@ -28,9 +28,8 @@ import record_turns as R    # noqa: E402
 import run                  # noqa: E402
 import turns as T           # noqa: E402
 
-DRAFT = pathlib.Path(os.environ.get("CH5_DRAFT", "/Users/paoloap/Desktop/🕹️/3 - Cash 🪙/1 - Earn 💰/"
-                     "1 - Syntax Studio 💎/🎯 Projects/📕 Manning Book/📚 Chapters/ch05/"
-                     "ch5 - Model-level optimization.md"))
+# The chapter draft is private. Set CH5_DRAFT to its path to run the checks that read it.
+DRAFT = pathlib.Path(os.environ.get("CH5_DRAFT", "draft-path-not-set.md"))
 PREFIX = "(EngineCore pid=4242) INFO 10-27 12:00:00 "
 
 

@@ -28,9 +28,8 @@ import prompts  # noqa: E402
 import run  # noqa: E402
 import vlog  # noqa: E402
 
-DRAFT = pathlib.Path(os.environ.get("CH06_DRAFT", "/Users/paoloap/Desktop/🕹️/3 - Cash 🪙/"
-                     "1 - Earn 💰/1 - Syntax Studio 💎/🎯 Projects/📕 Manning Book/📚 Chapters/"
-                     "ch06/ch6 - The KV cache.md"))
+# The chapter draft is private. Set CH06_DRAFT to its path to run the checks that read it.
+DRAFT = pathlib.Path(os.environ.get("CH06_DRAFT", "draft-path-not-set.md"))
 P = "(EngineCore pid=812) INFO 10-27 14:02:11 [{f}] "
 
 REFUSAL = (

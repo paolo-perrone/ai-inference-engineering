@@ -143,6 +143,6 @@ python3 test_run.py
 ```
 
 Runs on a Mac with no GPU. Parser inputs are vLLM 0.30.0's format strings filled with
-synthetic values. The fixture check re-reads the chapter draft (path in `CH06_DRAFT`, which
-defaults to the author's vault) and fails if any placeholder has no row in `fixtures.md`;
+synthetic values. The fixture check re-reads the chapter draft (set `CH06_DRAFT` to its
+path) and fails if any placeholder has no row in `fixtures.md`;
 it skips when the draft is not on the machine.
