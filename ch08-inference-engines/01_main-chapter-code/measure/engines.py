@@ -11,6 +11,7 @@ Chapter 6's measure folder supplies vLLM's log parsers (vlog.py), the long promp
 """
 import contextlib
 import dataclasses
+import http.client
 import json
 import os
 import pathlib
@@ -22,6 +23,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -29,6 +32,7 @@ CH06 = HERE.parents[2] / "ch06-kv-cache" / "01_main-chapter-code" / "measure"
 sys.path.append(str(CH06))
 import engine as ch06  # noqa: E402  chapter 6's YaRN override and helpers
 import vlog  # noqa: E402
+from budget import Budget, OutOfTime  # noqa: E402,F401
 
 RESULTS = HERE / "results"
 LOGS = RESULTS / "logs"
@@ -41,6 +45,22 @@ SMALL_BYTES_PER_TOKEN = 28_672    # Qwen2.5-Coder-1.5B: 2 x 28 x 2 x 128 x 2
 ANSWER = 180                      # the mini-session's answer length
 
 VERSIONS = {"vllm": "0.30.0", "sglang": "0.5.20", "trtllm": "1.2.1"}
+
+# Limits on every wait. The longest planned request is a cold 128k prompt and its answer,
+# about 100 seconds; an engine start took about 3 minutes in chapters 5 and 6.
+REQUEST_LIMIT_S, START_LIMIT_S, RESET_LIMIT_S, STOP_LIMIT_S = 300, 900, 60, 60
+CARD_EMPTY_MIB = 1_000            # what the driver itself may hold with no engine running
+
+clock, sleep = time.monotonic, time.sleep       # simulate.py replaces both
+budget = Budget()                               # run.py replaces it; this one has no deadline
+
+# SGLang 0.5.20 keeps 7,280 MiB of a 24 GB card back by default (arg_groups/memory_hook.py),
+# which leaves about 120,000 tokens, less than one session. Its pool is the free memory
+# after the weights less (1 - fraction) of the free memory before them
+# (mem_cache/kv_cache_configurator.py, _profile_available_bytes). With the 21.84 GiB chapter
+# 6 found free and 8.2 to 8.6 GiB of FP8 weights, 0.90 gives 207,000 to 214,000 tokens and
+# leaves 2.2 GiB for the forward pass. Arithmetic, until the smoke run reads the log.
+SGLANG_MEM_FRACTION = 0.90
 
 # The YaRN setting Qwen's model card documents, for engines that read config.json. Chapter 6
 # passes the same setting to vLLM 0.30.0 as rope_parameters (its engine.py, YARN_V030).
@@ -59,6 +79,7 @@ class Config:
     offload_gib: float | None = None      # vLLM's host tier
     tokenizer: str = "default"            # default | rust
     suffix: bool = False                  # chapter 5's suffix decoding
+    suffix_isolated: bool = False         # its tree of earlier answers off, as chapter 5 timed it
     force_v1: bool = False                # VLLM_USE_V2_MODEL_RUNNER=0
     attention_backend: str | None = None  # CUSTOM for beneath.py's plugin
     lora: dict | None = None              # name -> path
@@ -98,12 +119,15 @@ class Vllm:
              "--max-num-seqs"}
 
     def __init__(self, version=VERSIONS["vllm"], bin_dir=None):
-        self.version, self.bin_dir = version, bin_dir
+        self.version = version
+        self.bin_dir = os.path.expanduser(bin_dir) if bin_dir else None
 
     def exe(self):
         if self.bin_dir:
             return str(pathlib.Path(self.bin_dir) / "vllm")
         return shutil.which("vllm") or "vllm"
+
+    can_reset = True
 
     def command(self, c, port):
         f = [self.exe(), "serve", c.model, "--host", "127.0.0.1", "--port", str(port),
@@ -118,8 +142,10 @@ class Vllm:
         if c.offload_gib:
             f += ["--kv-offloading-size", f"{c.offload_gib:g}"]
         if c.suffix:
-            f += ["--speculative-config", json.dumps({"method": "suffix",
-                                                      "num_speculative_tokens": 32})]
+            spec = {"method": "suffix", "num_speculative_tokens": 32}
+            if c.suffix_isolated:        # vllm/config/speculative.py: 0 turns the tree off
+                spec["suffix_decoding_max_cached_requests"] = 0
+            f += ["--speculative-config", json.dumps(spec)]
         if c.attention_backend:
             f += ["--attention-backend", c.attention_backend]
         if c.sleep_mode:
@@ -128,12 +154,18 @@ class Vllm:
             f += ["--enable-lora", "--max-loras", "1", "--max-lora-rank", str(c.lora_rank),
                   "--lora-modules"] + [f"{k}={v}" for k, v in c.lora.items()]
         if c.profile_dir:
-            f += ["--profiler-config", json.dumps({"profiler": "torch",
-                                                   "torch_profiler_dir": c.profile_dir})]
+            # vllm/config/profiler.py. Without ignore_frontend a second trace, with no card
+            # kernels in it, lands beside the engine's.
+            f += ["--profiler-config", json.dumps({
+                "profiler": "torch", "torch_profiler_dir": c.profile_dir,
+                "ignore_frontend": True, "torch_profiler_with_stack": False})]
         if c.gpu_fraction:
             f += ["--gpu-memory-utilization", str(c.gpu_fraction)]
         f += list(c.extra)
-        env = {"VLLM_LOGGING_LEVEL": "INFO"}
+        # vllm/plugins/__init__.py loads every installed plugin unless VLLM_PLUGINS names the
+        # ones to load, and section 8.5's plugin is installed beside all of these servers.
+        env = {"VLLM_LOGGING_LEVEL": "INFO",
+               "VLLM_PLUGINS": "beneath" if c.attention_backend == "CUSTOM" else "none"}
         if c.tokenizer == "rust":
             env["VLLM_USE_FASTOKENS"] = "1"          # vllm/envs.py, off by default
         if c.force_v1:
@@ -167,24 +199,26 @@ class Vllm:
         })
         return out
 
-    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=3600):
+    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         body = {"model": model_name or c.model, "prompt": list(ids), "max_tokens": max_tokens,
                 "min_tokens": max_tokens, "temperature": 0, "ignore_eos": True, "stream": True,
                 "stream_options": {"include_usage": True}}
-        return openai_stream(url + "/v1/completions", body, timeout)
+        return openai_stream(url + "/v1/completions", body, timeout, on_token)
 
-    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=3600):
+    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         body = {"model": c.model, "prompt": text, "max_tokens": max_tokens,
                 "min_tokens": max_tokens, "temperature": 0, "ignore_eos": True, "stream": True,
                 "stream_options": {"include_usage": True}}
-        return openai_stream(url + "/v1/completions", body, timeout)
+        return openai_stream(url + "/v1/completions", body, timeout, on_token)
 
     def reset(self, url, external=False):
         """vllm/entrypoints/serve/dev/cache/api_router.py; needs VLLM_SERVER_DEV_MODE=1."""
         q = "?reset_external=true" if external else ""
         try:
-            r = post(url + "/reset_prefix_cache" + q, {})
-            return bool(r.get("success", True)) if isinstance(r, dict) else True
+            # {"success": false} while blocks are held, by a request or a host-tier copy
+            return post(url + "/reset_prefix_cache" + q, {}).get("success") is True
         except OSError:
             return False
 
@@ -201,10 +235,13 @@ class Sglang:
              "--max-total-tokens", "--chunked-prefill-size", "--tokenizer-backend",
              "--enable-cache-report", "--enable-lora", "--lora-paths", "--max-lora-rank",
              "--max-loras-per-batch", "--mem-fraction-static", "--attention-backend",
-             "--log-level"}
+             "--log-level", "--cuda-graph-max-bs-decode"}
 
     def __init__(self, version=VERSIONS["sglang"], bin_dir=None):
-        self.version, self.bin_dir = version, bin_dir
+        self.version = version
+        self.bin_dir = os.path.expanduser(bin_dir) if bin_dir else None
+
+    can_reset = True
 
     def python(self):
         return str(pathlib.Path(self.bin_dir) / "python") if self.bin_dir else sys.executable
@@ -222,8 +259,8 @@ class Sglang:
         if c.lora:
             f += ["--enable-lora", "--max-lora-rank", str(c.lora_rank), "--lora-paths"]
             f += [f"{k}={v}" for k, v in c.lora.items()]
-        if c.gpu_fraction:
-            f += ["--mem-fraction-static", str(c.gpu_fraction)]
+        f += ["--mem-fraction-static", str(c.gpu_fraction or SGLANG_MEM_FRACTION),
+              "--cuda-graph-max-bs-decode", "8"]    # one session at a time: 8 of the default 48
         return f + list(c.extra), {}
 
     def parse(self, text):
@@ -238,7 +275,8 @@ class Sglang:
                 "schedule_policy": _str(r"schedule_policy='(\w+)'", text),
                 "runner": None, "first_error_line": vlog.first_error_line(text)}
 
-    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=3600):
+    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         """POST /generate on input_ids, streamed (python/sglang/srt/entrypoints/http_server.py).
 
         meta_info carries prompt_tokens and cached_tokens (managers/tokenizer_manager.py).
@@ -248,18 +286,20 @@ class Sglang:
                                     "temperature": 0, "ignore_eos": True}}
         if model_name and c.lora and model_name in c.lora:
             body["lora_path"] = model_name
-        return sglang_stream(url + "/generate", body, timeout)
+        return sglang_stream(url + "/generate", body, timeout, on_token)
 
-    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=3600):
+    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         body = {"text": text, "stream": True,
                 "sampling_params": {"max_new_tokens": max_tokens, "min_new_tokens": max_tokens,
                                     "temperature": 0, "ignore_eos": True}}
-        return sglang_stream(url + "/generate", body, timeout)
+        return sglang_stream(url + "/generate", body, timeout, on_token)
 
     def reset(self, url, external=False):
-        """POST /flush_cache (http_server.py); refuses while requests run."""
+        """POST /flush_cache (http_server.py): 200 when flushed, 400 when it refused because
+        a request still runs; ?timeout= makes it wait for the engine to go idle."""
         try:
-            post(url + "/flush_cache", {})
+            post(url + "/flush_cache?timeout=30", {})
             return True
         except OSError:
             return False
@@ -275,10 +315,13 @@ class Trtllm:
     # tensorrt_llm/commands/serve.py at v1.2.1, click options.
     FLAGS = {"--host", "--port", "--backend", "--max_seq_len", "--max_num_tokens",
              "--enable_chunked_prefill", "--kv_cache_free_gpu_memory_fraction",
-             "--extra_llm_api_options"}
+             "--extra_llm_api_options", "--max_batch_size"}
+
+    can_reset = False                      # no reset route in serve/openai_server.py: restart
 
     def __init__(self, version=VERSIONS["trtllm"], bin_dir=None):
-        self.version, self.bin_dir = version, bin_dir
+        self.version = version
+        self.bin_dir = os.path.expanduser(bin_dir) if bin_dir else None
 
     def exe(self):
         return str(pathlib.Path(self.bin_dir) / "trtllm-serve") if self.bin_dir else "trtllm-serve"
@@ -288,7 +331,7 @@ class Trtllm:
         token limit per step of 8,192, the default; a 128k prompt runs in chunks of it."""
         f = [self.exe(), c.model, "--host", "127.0.0.1", "--port", str(port),
              "--backend", "pytorch", "--max_seq_len", str(c.max_len),
-             "--max_num_tokens", "8192", "--enable_chunked_prefill"]
+             "--max_num_tokens", "8192", "--max_batch_size", "8", "--enable_chunked_prefill"]
         options = {"kv_cache_config": {"enable_block_reuse": True, "dtype": "auto"}}
         if c.pool_tokens:
             options["kv_cache_config"]["max_tokens"] = c.pool_tokens
@@ -320,22 +363,24 @@ class Trtllm:
                 "prefill_chunk": 8192, "runner": None,
                 "first_error_line": vlog.first_error_line(text)}
 
-    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=3600):
+    def request(self, url, ids, c, model_name=None, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         """/v1/completions takes a list of token ids (serve/openai_protocol.py,
         CompletionRequest.prompt) and has min_tokens and ignore_eos."""
         body = {"model": c.model, "prompt": list(ids), "max_tokens": max_tokens,
                 "min_tokens": max_tokens, "temperature": 0, "ignore_eos": True, "stream": True,
                 "stream_options": {"include_usage": True}}
-        return openai_stream(url + "/v1/completions", body, timeout)
+        return openai_stream(url + "/v1/completions", body, timeout, on_token)
 
-    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=3600):
+    def text_request(self, url, text, c, max_tokens=ANSWER, timeout=REQUEST_LIMIT_S,
+                on_token=None):
         body = {"model": c.model, "prompt": text, "max_tokens": max_tokens,
                 "min_tokens": max_tokens, "temperature": 0, "ignore_eos": True, "stream": True,
                 "stream_options": {"include_usage": True}}
-        return openai_stream(url + "/v1/completions", body, timeout)
+        return openai_stream(url + "/v1/completions", body, timeout, on_token)
 
     def reset(self, url, external=False):
-        return False                       # no reset route in serve/openai_server.py: restart
+        return False
 
     def metrics(self, url):
         return {}
@@ -351,38 +396,82 @@ def adapter(name, versions=None, bins=None):
 
 # ------------------------------------------------------------------ HTTP
 
+class RequestFailed(Exception):
+    """The engine refused, stalled past the limit or broke off. The pass that sent it ends."""
+
+
+class BadReply(Exception):
+    """The engine answered something other than what was asked: a length does not match."""
+
+
 def get(url, timeout=10):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="replace")
 
 
-def post(url, body, timeout=600):
+def post(url, body, timeout=REQUEST_LIMIT_S):
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=max(1, min(timeout, budget.left()))) as r:
         raw = r.read().decode("utf-8", errors="replace")
     try:
-        return json.loads(raw) if raw.strip() else {}
+        out = json.loads(raw) if raw.strip() else {}
     except ValueError:
         return {"raw": raw}
+    return out if isinstance(out, dict) else {"raw": out}
 
 
-def _sse(url, body, timeout):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+def _sse(url, body, limit):
+    """Yield (seconds since the send, event) for one streamed request.
+
+    The whole request gets `limit` seconds, the 5 minutes of REQUEST_LIMIT_S or what is left
+    of the session. The socket's timeout shrinks with it, so a stream that trickles cannot
+    outlast it.
+    """
+    limit = min(limit, budget.left())
+    if limit <= 0:
+        raise OutOfTime("no time left for a request")
+    data = json.dumps(body).encode()
+    u = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=limit)
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        for line in r:
+    try:
+        conn.connect()
+        sock = conn.sock
+        conn.request("POST", u.path + (f"?{u.query}" if u.query else ""), data,
+                     {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        if r.status != 200:
+            raise RequestFailed(f"HTTP {r.status}: {r.read(600).decode('utf-8', 'replace')}")
+        while True:
+            spare = limit - (time.monotonic() - t0)
+            if spare <= 0:
+                raise TimeoutError
+            sock.settimeout(spare)
+            line = r.readline()
+            if not line:
+                break
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
                 break
-            yield time.monotonic() - t0, json.loads(data)
+            msg = json.loads(payload)
+            if msg.get("error"):
+                raise RequestFailed(f"the engine reported: {str(msg['error'])[:600]}")
+            yield time.monotonic() - t0, msg
+    except TimeoutError:
+        if budget.left() <= 0:
+            raise OutOfTime("the session's time ran out inside a request") from None
+        raise RequestFailed(f"no complete answer within {limit:.0f} s") from None
+    except (OSError, http.client.HTTPException) as e:
+        raise RequestFailed(f"the connection broke: {e!r}") from e
+    finally:
+        conn.close()
 
 
-def openai_stream(url, body, timeout):
+def openai_stream(url, body, timeout, on_token=None):
     """A streamed /v1/completions: time to the first token, time per token, and the
     usage block's prompt_tokens and prompt_tokens_details.cached_tokens."""
     first = last = None
@@ -397,18 +486,20 @@ def openai_stream(url, body, timeout):
                     gaps.append(t - prev)
                 prev = last = t
                 n += 1
+                if on_token:
+                    on_token(n)
     if first is None:
-        raise RuntimeError("the endpoint streamed no tokens")
+        raise RequestFailed("the endpoint streamed no tokens")
     details = usage.get("prompt_tokens_details") or {}
     k = usage.get("completion_tokens") or n
     return {"ttft_s": round(first, 4),
             "tpot_ms": round((last - first) * 1000 / (k - 1), 3) if k > 1 else None,
             "completion_tokens": k, "prompt_tokens": usage.get("prompt_tokens"),
             "cached_tokens": details.get("cached_tokens"),
-            "max_gap_ms": round(max(gaps) * 1000, 2) if gaps else None, "text": "".join(text)}
+            "gaps_ms": [round(g * 1000, 2) for g in gaps], "text": "".join(text)}
 
 
-def sglang_stream(url, body, timeout):
+def sglang_stream(url, body, timeout, on_token=None):
     """A streamed /generate: each event carries the text so far and meta_info."""
     first = last = None
     meta, seen, text = {}, 0, ""
@@ -420,12 +511,49 @@ def sglang_stream(url, body, timeout):
             first = t if first is None else first
             last, seen = t, done
     if first is None:
-        raise RuntimeError("the endpoint streamed no tokens")
+        raise RequestFailed("the endpoint streamed no tokens")
     k = meta.get("completion_tokens") or seen
     return {"ttft_s": round(first, 4),
             "tpot_ms": round((last - first) * 1000 / (k - 1), 3) if k > 1 else None,
             "completion_tokens": k, "prompt_tokens": meta.get("prompt_tokens"),
-            "cached_tokens": meta.get("cached_tokens"), "max_gap_ms": None, "text": text}
+            "cached_tokens": meta.get("cached_tokens"), "gaps_ms": [], "text": text}
+
+
+def send(ad, url, c, ids=None, text=None, expect=None, max_tokens=ANSWER, model_name=None,
+         on_token=None):
+    """One request, checked. The engine has to report the prompt length that was sent and
+    the answer length that was asked, or the reply is refused: a prompt cut short or an
+    answer that stopped early would give a number that looks right."""
+    budget.check("a request", need=1)
+    if ids is not None:
+        r = ad.request(url, ids, c, model_name=model_name, max_tokens=max_tokens,
+                       on_token=on_token)
+        expect = len(ids)
+    else:
+        r = ad.text_request(url, text, c, max_tokens=max_tokens)
+    if r["prompt_tokens"] != expect:
+        raise BadReply(f"sent {expect:,} prompt tokens, the engine reports {r['prompt_tokens']}")
+    if r["completion_tokens"] != max_tokens:
+        raise BadReply(f"asked for {max_tokens} tokens, the engine wrote {r['completion_tokens']}")
+    return r
+
+
+def empty_cache(ad, url, external=False):
+    """Ask for an empty cache until the engine says yes, for up to RESET_LIMIT_S.
+
+    vLLM refuses while a request or a host-tier copy still holds blocks, and SGLang while
+    anything runs. False means it never agreed, and the caller restarts the server.
+    """
+    if not ad.can_reset:
+        return False
+    end = clock() + RESET_LIMIT_S
+    while True:
+        if ad.reset(url, external=external):
+            return True
+        if clock() >= end:
+            return False
+        budget.check("a cache reset")
+        sleep(1)
 
 
 # ------------------------------------------------------------------ starting a server
@@ -436,27 +564,31 @@ class StartFailed(Exception):
         self.info = info
 
 
-def cpu_list(n, siblings=None):
-    """The first `n` logical processors, keeping a core's 2 threads together.
+class NotInstalled(StartFailed):
+    """The engine's command is not on this machine. Recorded as that, never as the card's limit."""
 
-    Reads /sys/devices/system/cpu/cpu*/topology/thread_siblings_list. Returns None when
-    the host has fewer than `n`, which drops that arm.
+
+def cpu_list(n, siblings=None, allowed=None):
+    """The first `n` logical processors this process may use, a core's 2 threads together.
+
+    `allowed` is os.sched_getaffinity's set: a container can be limited to some of the
+    host's processors, and taskset fails on the others. Returns None when there are fewer
+    than `n`, which drops that arm.
     """
     if siblings is None:
-        siblings = []
-        for p in sorted(pathlib.Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/"
-                                                                       "thread_siblings_list")):
-            siblings.append(p.read_text().strip())
-    groups, seen = [], set()
+        siblings = [p.read_text().strip() for p in sorted(pathlib.Path(
+            "/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list"))]
+    if allowed is None and hasattr(os, "sched_getaffinity"):
+        allowed = os.sched_getaffinity(0)
+    groups = []
     for s in siblings:
         ids = []
         for part in s.split(","):
             a, _, b = part.partition("-")
             ids += list(range(int(a), int(b or a) + 1))
-        key = tuple(sorted(ids))
-        if key not in seen:
-            seen.add(key)
-            groups.append(list(key))
+        ids = [i for i in sorted(ids) if allowed is None or i in allowed]
+        if ids and ids not in groups:
+            groups.append(ids)
     out = []
     for g in groups:
         if len(out) + len(g) <= n:
@@ -464,16 +596,82 @@ def cpu_list(n, siblings=None):
     return ",".join(map(str, sorted(out))) if len(out) == n else None
 
 
+def processes():
+    """Every live process as {pid: (parent, group, start time)}; the dead ones left out."""
+    out = {}
+    if pathlib.Path("/proc/self/stat").exists():
+        for p in pathlib.Path("/proc").glob("[0-9]*/stat"):
+            try:
+                f = p.read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if f[0] not in "ZX":
+                out[int(p.parent.name)] = (int(f[1]), int(f[2]), f[19])
+        return out
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="], capture_output=True,
+                          text=True).stdout.splitlines()
+    for row in rows:
+        f = row.split(None, 4)
+        if len(f) == 5 and not f[3].startswith("Z"):
+            out[int(f[0])] = (int(f[1]), int(f[2]), f[4])
+    return out
+
+
+def family(pid):
+    """The process `pid`, its group and everything below it, as {(pid, start time)}.
+
+    TensorRT-LLM starts its worker through MPI, outside the server's own group, so the
+    group alone is not enough.
+    """
+    procs = processes()
+    mine = {p for p, (_, group, _) in procs.items() if group == pid or p == pid}
+    while True:
+        more = {p for p, (parent, _, _) in procs.items() if parent in mine} - mine
+        if not more:
+            return {(p, procs[p][2]) for p in mine}
+        mine |= more
+
+
+def card_used_mib():
+    """Memory in use on the card, or None with no nvidia-smi (a laptop)."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                           timeout=30)
+        return int(r.stdout.split()[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def wait_for_empty_card(name):
+    """A worker left behind makes the next engine refuse to start, so look before starting."""
+    end = clock() + STOP_LIMIT_S
+    while True:
+        used = card_used_mib()
+        if used is None or used < CARD_EMPTY_MIB:
+            return
+        if clock() >= end:
+            raise StartFailed({"first_error_line": f"the card still holds {used:,} MiB before "
+                                                   f"{name}: an earlier engine is still on it"})
+        sleep(2)
+
+
 @contextlib.contextmanager
-def serving(ad, c, runlog, timeout=2400, health="/health"):
+def serving(ad, c, runlog, beside=False, health="/health"):
     """Start the server for config `c`; yield (url, log path); stop it however the block ends.
 
-    A start that exits first raises StartFailed with what the log says, so a refused start
-    is data. The server's process group is stopped at the end; nothing else is touched.
+    `beside` marks a second engine that shares the card on purpose. A start that exits
+    first raises StartFailed with what the log says, so a refused start is data. Only the
+    processes this server started are stopped.
     """
+    budget.check(f"the start of {c.name}", need=60)
+    if not beside:
+        wait_for_empty_card(c.name)
     LOGS.mkdir(parents=True, exist_ok=True)
     port = free_port()
     argv, env_add = ad.command(c, port)
+    if not (os.path.sep in argv[0] and pathlib.Path(argv[0]).exists()) and not shutil.which(argv[0]):
+        raise NotInstalled({"first_error_line": f"not installed: {argv[0]}", "not_installed": True})
     if hasattr(ad, "files"):
         ad.files(c)
     if c.cpus:
@@ -484,43 +682,62 @@ def serving(ad, c, runlog, timeout=2400, health="/health"):
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                             env={**os.environ, **env_add})
     url = f"http://127.0.0.1:{port}"
+    seen = set()
     try:
-        deadline = time.monotonic() + timeout
+        end = clock() + min(START_LIMIT_S, budget.left())
         while True:
             if proc.poll() is not None:
                 log.flush()
                 text = log_path.read_text(encoding="utf-8", errors="replace")
                 info = ad.parse(text)
-                info.update({"returncode": proc.returncode, "log": str(log_path.relative_to(HERE)),
+                info.update({"returncode": proc.returncode, "log": log_path.name,
                              "log_tail": text.splitlines()[-40:]})
                 raise StartFailed(info)
+            seen |= family(proc.pid)
             try:
                 with urllib.request.urlopen(url + health, timeout=5) as r:
                     if r.status == 200:
                         break
             except OSError:
                 pass
-            if time.monotonic() > deadline:
-                raise StartFailed({"first_error_line": f"no {health} within {timeout} s",
-                                   "log": str(log_path.relative_to(HERE))})
-            time.sleep(2)
+            if clock() > end:
+                budget.check(f"the start of {c.name}")
+                raise StartFailed({"first_error_line": f"no {health} within "
+                                                       f"{START_LIMIT_S // 60} minutes",
+                                   "log": log_path.name})
+            sleep(2)
         yield url, log_path
     finally:
-        stop(proc, log)
+        stop(proc, log, seen)
 
 
-def stop(proc, log):
-    """Stop this server's own process group: SIGTERM, then SIGKILL after 60 s."""
-    if proc.poll() is None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+def stop(proc, log, seen=()):
+    """Stop this server and every process it started, and wait until all of them are gone.
+
+    SIGTERM first, SIGKILL for whatever is left after a minute. A process counts as this
+    server's only by its pid and start time together, so a reused pid is never touched.
+    """
+    mine = set(seen) | (family(proc.pid) if proc.poll() is None else
+                        {(p, s) for p, (_, g, s) in processes().items() if g == proc.pid})
+    for sig, wait_s in ((signal.SIGTERM, STOP_LIMIT_S), (signal.SIGKILL, 15)):
+        end = time.monotonic() + wait_s
+        live = _live(mine)
+        for pid in live:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+        while live and time.monotonic() < end:
+            proc.poll()                         # reaps the server itself
+            time.sleep(0.2)
+            live = _live(mine)
+        if not live:
+            break
+    proc.poll()
     log.close()
+
+
+def _live(mine):
+    now = processes()
+    return [pid for pid, start in mine if pid in now and now[pid][2] == start]
 
 
 def parsed_log(ad, log_path):

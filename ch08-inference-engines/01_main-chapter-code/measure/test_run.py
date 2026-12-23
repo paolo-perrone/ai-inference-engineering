@@ -1,30 +1,47 @@
 #!/usr/bin/env python3
 """Tests for chapter 8's measurement code. No GPU, no engine, no network.
 
-Log lines are each engine's own format strings, read at the pinned version, filled with
-obviously synthetic values. They test the parsing, never a result. A small local HTTP
-server stands in for each engine's streaming endpoint.
+  python3 test_run.py                 all of them, about a minute
+  python3 test_run.py Failures        one group
 
-  python3 test_run.py
+Log lines are each engine's own format strings, read at the pinned version, filled with
+obviously synthetic values: they test the parsing, never a result. `Failures` runs run.py's
+subcommands against simulate.py's card and breaks things on purpose. `Processes` starts and
+stops real ones, and `SessionScript` runs session.sh with stand-ins for uv, apt and Runpod.
 """
 import contextlib
 import http.server
 import io
 import json
+import os
 import pathlib
+import stat
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
+import budget as B  # noqa: E402
 import engines as E  # noqa: E402
 import radix  # noqa: E402
 import run  # noqa: E402
 import session as S  # noqa: E402
+import simulate as Z  # noqa: E402
 import prompts  # noqa: E402
+
+
+def quiet(fn, *a, **k):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        r = fn(*a, **k)
+    return r, out.getvalue()
 
 
 class Simulator(unittest.TestCase):
@@ -41,14 +58,12 @@ class Simulator(unittest.TestCase):
 
     def test_whole_prompt_chunks(self):
         """The first exercise: with one chunk per prompt, A3 finds only the shared opening,
-        because agent B's arrival evicts A's whole prompt node and the opening is an inner
-        node B's own path still holds."""
+        an inner node that agent B's own path still holds."""
         rows = radix.session(chunk=10**6, out=io.StringIO())
         self.assertEqual(rows[3][3], S.OPENING)
 
     def test_demo_runs(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            radix.demo()
+        quiet(radix.demo)
 
 
 class Session(unittest.TestCase):
@@ -63,6 +78,25 @@ class Session(unittest.TestCase):
         self.assertEqual(t["A2"][:len(t["A1"])], t["A1"])
         self.assertEqual(t["A1"][:S.OPENING], t["B1"][:S.OPENING])
         self.assertNotEqual(t["A1"][S.OPENING], t["B1"][S.OPENING])
+
+    def test_canonical_settles_a_join(self):
+        """A tokenizer that merges 7, 8 into 78: ids holding 7, 8 are not what their text gives."""
+        class Merging:
+            tok = property(lambda self: self)
+
+            def decode(self, ids):
+                return " ".join(map(str, ids)).replace("7 8", "78")
+
+            def encode(self, text):
+                return [int(w) for w in text.split()]
+        self.assertEqual(S.canonical(Merging(), [1, 7, 8, 2]), [1, 78, 2])
+
+    def test_warm_turns_share_the_base_and_nothing_else(self):
+        with mock.patch.object(prompts, "corpus_ids", Z.corpus_ids):
+            w = S.WarmTurns(Z.Tokens("m"), None, list(range(50_000, 90_000)))
+            a, b = w.next(50), w.next(50)
+        self.assertEqual((a["new"], b["new"]), (50, 50))
+        self.assertEqual(S.shared(a["ids"], b["ids"]), 40_000)
 
 
 class Parsers(unittest.TestCase):
@@ -92,27 +126,45 @@ class Parsers(unittest.TestCase):
         p = E.Trtllm().parse(text)
         self.assertEqual((p["pool_tokens"], p["tokens_per_block"]), (4242, 32))
 
+    def test_kernel_table_skips_a_trace_with_no_kernels(self):
+        with tempfile.TemporaryDirectory() as d:
+            ev = [{"cat": "kernel", "name": "gemm", "dur": 1000}] * 56
+            pathlib.Path(d, "engine.json").write_text(json.dumps({"traceEvents": ev}))
+            pathlib.Path(d, "front.json").write_text(json.dumps({"traceEvents": [{"cat": "cpu"}]}))
+            os.utime(pathlib.Path(d, "front.json"), (time.time() + 5,) * 2)
+            t = run.kernel_table(d, since=time.time() - 60)
+        self.assertEqual((t["steps"], t["top_kernels"]), (2, [["gemm", 56, 56.0]]))
+
 
 class Commands(unittest.TestCase):
-    def configs(self):
-        a = run.parser().parse_args(["m01"])
-        return a, [E.Config("x", suffix=True, offload_gib=14, pool_tokens=1000, lora={"a": "/a"},
-                            attention_backend="CUSTOM", sleep_mode=True, profile_dir="/t",
-                            gpu_fraction=0.2, tokenizer="rust")]
-
     def test_every_flag_is_one_the_engine_has(self):
-        a, cs = self.configs()
-        for name, ad in run.adapters(a).items():
-            for c in cs:
-                argv, _ = ad.command(c, 8000)
-                flags = {x for x in argv if isinstance(x, str) and x.startswith("--")}
-                self.assertLessEqual(flags, ad.FLAGS, name)
+        c = E.Config("x", suffix=True, suffix_isolated=True, offload_gib=14, pool_tokens=1000,
+                     lora={"a": "/a"}, attention_backend="CUSTOM", sleep_mode=True,
+                     profile_dir="/t", gpu_fraction=0.2, tokenizer="rust")
+        for name, ad in run.adapters(run.parser().parse_args(["m01"])).items():
+            argv, _ = ad.command(c, 8000)
+            self.assertLessEqual({x for x in argv if x.startswith("--")}, ad.FLAGS, name)
 
     def test_pinned_pool_in_bytes(self):
         argv, _ = E.Vllm().command(E.Config("x", pool_tokens=206_704), 8000)
         self.assertIn(str(206_704 * 57_344), argv)
 
-    def test_yarn_copy(self):
+    def test_the_plugin_loads_in_its_own_server_only(self):
+        self.assertEqual(E.Vllm().command(E.Config("x"), 1)[1]["VLLM_PLUGINS"], "none")
+        plug = E.Config("x", attention_backend="CUSTOM")
+        self.assertEqual(E.Vllm().command(plug, 1)[1]["VLLM_PLUGINS"], "beneath")
+
+    def test_sglang_asks_for_room_for_the_session(self):
+        argv, _ = E.Sglang().command(E.Config("x", engine="sglang"), 1)
+        f = float(argv[argv.index("--mem-fraction-static") + 1])
+        for weights in (8.2, 8.6):            # GiB; the pool formula of kv_cache_configurator.py
+            pool = (21.84 - weights - 21.84 * (1 - f)) * 2**30 / E.BYTES_PER_TOKEN
+            self.assertGreater(pool, radix.POOL)
+
+    def test_a_home_folder_in_a_bin_path(self):
+        self.assertEqual(E.Vllm(bin_dir="~/v/bin").exe(), os.path.expanduser("~/v/bin/vllm"))
+
+    def test_yarn_copy_says_131072_in_both_places(self):
         with tempfile.TemporaryDirectory() as d:
             src, dst = pathlib.Path(d, "src"), pathlib.Path(d, "dst")
             src.mkdir()
@@ -120,34 +172,234 @@ class Commands(unittest.TestCase):
             (src / "model.safetensors").write_text("x")
             run.write_yarn_copy(src, dst)
             cfg = json.loads((dst / "config.json").read_text())
-            self.assertEqual(cfg["rope_scaling"]["factor"], 4.0)
+            self.assertEqual(cfg["max_position_embeddings"], 131_072)
+            self.assertEqual(cfg["rope_scaling"]["original_max_position_embeddings"], 32_768)
             self.assertTrue((dst / "model.safetensors").is_symlink())
 
-    def test_cpu_list_keeps_siblings(self):
-        self.assertEqual(E.cpu_list(4, ["0,6", "1,7", "2,8"]), "0,1,6,7")
-        self.assertIsNone(E.cpu_list(8, ["0", "1"]))
+    def test_cpu_list_keeps_siblings_and_the_containers_limit(self):
+        self.assertEqual(E.cpu_list(4, ["0,6", "1,7", "2,8"], None), "0,1,6,7")
+        self.assertEqual(E.cpu_list(2, ["0,6", "1,7", "2,8"], {1, 7, 2}), "1,7")
+        self.assertIsNone(E.cpu_list(8, ["0", "1"], {0, 1}))
 
-    def test_dry_run_every_subcommand(self):
-        for i in run.ORDER + ["prepare"]:
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                run.main([i, "--dry-run"])
-            self.assertTrue(out.getvalue().strip(), i)
+    def test_dry_run_every_subcommand_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(E, "RESULTS", pathlib.Path(d)):
+            for i in run.ORDER + ["prepare"]:
+                self.assertTrue(quiet(run.main, [i, "--dry-run"])[1].strip(), i)
+            self.assertEqual(list(pathlib.Path(d).iterdir()), [])
 
     def test_fit_recovers_its_coefficients(self):
         pts = [(n, d, 0.2 * n / 1000 + 0.004 * ((d + n) ** 2 - d ** 2) / 1e6)
                for n, d in ((128_050, 0), (232, 128_048), (48_000, 80_000), (126_000, 2_048))]
         f = run.fit_prefill(pts)
         self.assertAlmostEqual(f["linear_s_per_1k"], 0.2, places=3)
-
-    def test_summary_of_passes(self):
-        p = [[{"turn": t, "prompt_tokens": 100, "cached_tokens": c, "ttft_s": 1.0}
-              for t, c in (("A1", 0), ("A2", 50))] for _ in range(5)]
-        s = run.summarize_session(p)
-        self.assertEqual((s["hit_rate"], s["total_wait_s"]), (0.25, 2.0))
+        self.assertAlmostEqual(f["squared_s_per_1k2"], 0.004, places=5)
 
 
-class Streams(unittest.TestCase):
-    """The 2 streaming readers against a local server that speaks each engine's format."""
+class Clock(unittest.TestCase):
+    def test_ends_at_the_first_of_minutes_and_dollars(self):
+        self.assertEqual(B.Budget(minutes=60).minutes, 60)
+        b = B.Budget()
+        self.assertLess(b.minutes, 530)       # the disk's price moves the $6.10 end earlier
+        self.assertAlmostEqual(b.minutes / 60 * b.per_hour, 6.10, places=6)
+
+    def test_kept_on_disk_and_moved_by_a_new_machine(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, SESSION_START=""):
+            p = pathlib.Path(d, "session.json")
+            with mock.patch.object(B, "wall", lambda: 1_000.0):
+                B.Budget(p)
+            with mock.patch.object(B, "wall", lambda: 1_000.0 + 3_600):
+                self.assertEqual(B.Budget(p).used(), 3_600)
+                os.environ["SESSION_START"] = "4000"
+                self.assertEqual(B.Budget(p).used(), 600)
+                self.assertEqual(B.Budget(p).started, 4_000)
+
+    def test_stops_before_work_it_cannot_finish(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(B, "wall", lambda: 0.0), \
+                mock.patch.dict(os.environ, SESSION_START="0"):
+            b = B.Budget(pathlib.Path(d, "s.json"), minutes=5)
+            b.started = 0.0
+            b.check("a request", need=299)
+            with self.assertRaises(B.OutOfTime):
+                b.check("a pass", need=420)
+
+
+class Failures(unittest.TestCase):
+    """run.py's own subcommands on a simulated card, with things going wrong."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = pathlib.Path(d.name)
+
+    def go(self, ids, args=(), **faults):
+        card = Z.Card(**faults)
+        with Z.simulated(card, self.dir):
+            for i in ids:
+                self.code, self.out = quiet(run.main, [i, *args])
+        return card
+
+    def arms(self, name):
+        return json.loads((self.dir / f"{name}.json").read_text())["arms"]
+
+    def ok(self, name):
+        return json.loads((self.dir / f"{name}.json").read_text())["ok"]
+
+    def test_the_whole_session_and_its_minutes(self):
+        got = Z.minutes_by_id(Z.Card(), self.dir)
+        for name, m in got.items():
+            self.assertAlmostEqual(m, run.MINUTES[name], delta=0.6, msg=name)
+        s = self.arms("m04")["vllm"]["summary"]
+        self.assertEqual([s["turns"][t]["cached_tokens"]["median"] for t in s["turns"]],
+                         run.EXPECTED_VLLM)
+        with mock.patch.object(prompts.measure, "write_baseline") as wrote:
+            self.go(["report"])
+        win = wrote.call_args[0][0]
+        self.assertAlmostEqual(win["ch08_session_wait_default_s"], 313, delta=1)
+        self.assertAlmostEqual(win["ch08_session_wait_tier14_rust_s"], 173, delta=3)
+
+    def test_an_engine_that_refuses_the_long_prompt_erases_nothing(self):
+        self.go(["m01"], no_long=("trtllm",))
+        a = self.arms("m01")
+        self.assertTrue(a["vllm"]["ok"] and a["sglang"]["ok"])
+        self.assertIn("32,768", a["trtllm"]["error"])
+        self.assertEqual(a["trtllm"]["parsed"]["pool_tokens"], 210_016)   # what it did find
+        self.assertFalse(self.ok("m01"))
+
+    def test_a_missing_engine_is_recorded_as_not_installed(self):
+        self.go(["m01", "m04"], missing=("trtllm",))
+        self.assertTrue(self.arms("m01")["trtllm"]["not_installed"])
+        a = self.arms("m04")
+        self.assertEqual([len(a[k]["passes"]) for k in ("vllm", "vllm_host_tier", "sglang")],
+                         [5, 5, 5])
+        self.assertIn("m01", a["trtllm"]["error"])
+
+    def test_smoke_leaves_out_tensorrt_and_stops_for_the_others(self):
+        self.go(["smoke", "m01"], no_long=("trtllm",))
+        self.assertIn("smoke", self.arms("m01")["trtllm"]["error"])
+        for i in ("smoke", "m01"):
+            (self.dir / f"{i}.json").unlink()
+        with self.assertRaises(SystemExit) as e:
+            self.go(["all"], pool={"sglang": 120_000})
+        self.assertIn("sglang", str(e.exception))
+        self.assertFalse((self.dir / "m01.json").exists())
+
+    def test_a_broken_pass_keeps_the_ones_before_it_and_is_taken_again(self):
+        self.go(["m01"])
+        card = Z.Card()
+        real, once = card.request, [15]               # the 15th request, in the third pass
+
+        def breaks(*a, **k):
+            if card.sent in once:
+                once.clear()
+                raise E.RequestFailed("simulated: the connection broke")
+            return real(*a, **k)
+        card.request = breaks
+        with Z.simulated(card, self.dir):
+            quiet(run.main, ["m04", "--engines", "vllm"])
+        self.assertEqual(len(self.arms("m04")["vllm"]["passes"]), 2)
+        self.assertTrue(self.arms("m04")["vllm_host_tier"]["ok"])
+        again = self.go(["m04"], ["--engines", "vllm"])
+        self.assertEqual(again.starts, ["m04-vllm"])
+        self.assertEqual(again.sent, 18)              # the 3 missing passes and nothing else
+        self.assertTrue(self.ok("m04"))
+
+    def test_a_server_that_never_starts_is_not_a_result(self):
+        self.go(["m01", "m07"], no_start=("m07-sleep",))
+        self.assertFalse(self.ok("m07"))
+        self.go(["m07"])
+        self.assertTrue(self.ok("m07"))
+
+    def test_one_engine_again_keeps_the_others(self):
+        self.go(["m01"], missing=("sglang",))
+        card = self.go(["m01"], ["--engines", "sglang"])
+        self.assertEqual(card.starts, ["m01-sglang"])
+        self.assertTrue(all(x["ok"] for x in self.arms("m01").values()))
+
+    def test_nothing_runs_without_m01(self):
+        for i in run.ORDER[2:]:
+            with self.assertRaises(SystemExit):
+                self.go([i])
+
+    def waits(self):
+        a = self.arms("m04")
+        return [a[k]["summary"]["total_wait_s"] for k in ("vllm", "vllm_host_tier")], \
+            a["vllm"]["emptied_by"]
+
+    def test_a_reset_refused_at_first_is_asked_again(self):
+        self.go(["m01", "m04"], ["--engines", "vllm"], refuse_reset=3)
+        (default, tier), how = self.waits()
+        self.assertAlmostEqual(default, 311, delta=1)
+        self.assertAlmostEqual(tier, 171, delta=1)
+        self.assertEqual((how["reset"], how["restart"]), (4, 1))
+
+    def test_a_reset_always_refused_becomes_a_restart(self):
+        self.go(["m01", "m04"], ["--engines", "vllm"], refuse_reset="always")
+        (default, tier), how = self.waits()
+        self.assertAlmostEqual(default, 311, delta=1)
+        self.assertAlmostEqual(tier, 171, delta=1)
+        self.assertEqual((how["reset"], how["restart"], how["refused"]), (0, 5, 4))
+
+    def test_a_reset_that_says_yes_and_does_nothing(self):
+        """Caught by the count for vLLM, and by the clock when the tier's hits are not counted."""
+        for faults in ({}, {"tier_uncounted": True}):
+            with self.subTest(faults), mock.patch.object(Z.Server, "reset", lambda s, x: True):
+                self.go(["m01", "m04"], ["--engines", "vllm", "--fresh"], **faults)
+                (default, tier), how = self.waits()
+                self.assertAlmostEqual(default, 311, delta=1)
+                self.assertAlmostEqual(tier, 171, delta=1)
+                self.assertEqual((how["dirty"], how["restart"]), (4, 5))
+
+    def test_a_short_answer_is_refused(self):
+        self.go(["m01"], short_answer=("sglang",))
+        self.assertIn("asked for", self.arms("m01")["sglang"]["error"])
+        with self.assertRaises(E.BadReply):
+            ad = mock.Mock(request=lambda *a, **k: {"prompt_tokens": 9, "completion_tokens": 180})
+            E.send(ad, "u", None, ids=[1] * 10)
+
+    def test_a_small_pool_is_not_compared(self):
+        self.go(["m01", "m04"], pool={"sglang": 140_000})
+        a = self.arms("m04")
+        self.assertIn("140,000", a["sglang"]["error"])
+        self.assertEqual(a["vllm"]["pool_tokens"], 206_704)
+
+    def test_the_sessions_end_keeps_what_finished(self):
+        self.go(["m01"], ["--stop-after", "1000", "--max-cost", "100"])
+        with mock.patch.dict(os.environ, SESSION_START="0"):
+            card = self.go(["m04"], ["--stop-after", "60"])
+        self.assertEqual(self.code, 3)
+        self.assertLess(card.t, 60 * 60)
+        a = self.arms("m04")
+        self.assertTrue(a["vllm"]["ok"])
+        self.assertIn("stopped", a["vllm_host_tier"]["error"])
+        self.assertGreater(len(a["vllm_host_tier"]["passes"]), 0)
+
+    def test_the_second_engine_is_tried_at_smaller_shares(self):
+        self.go(["m01"])
+        card = Z.Card()
+        real, tried = card.serving, []
+
+        @contextlib.contextmanager
+        def refuses(ad, c, *a, **k):
+            if k.get("beside"):
+                tried.append(c.gpu_fraction)
+                if c.gpu_fraction > 0.22:
+                    raise E.StartFailed({"first_error_line": "Free memory on device is less"})
+            with real(ad, c, *a, **k) as x:
+                yield x
+        card.serving = refuses
+        with Z.simulated(card, self.dir):
+            quiet(run.main, ["m08"])
+        self.assertEqual((tried, self.arms("m08")["beside"]["share"]), ([0.24, 0.22], 0.22))
+
+    def test_level_2_runs_only_when_level_1_does_not_fit(self):
+        self.go(["m01"])
+        with mock.patch.object(run, "SMALL_INSTANCE_GIB", 5):
+            self.go(["m07"])
+        self.assertTrue(self.arms("m07")["level2"]["ok"])
+
+
+class Streaming(unittest.TestCase):
+    """The streaming readers and the request limit, against a local server."""
 
     @classmethod
     def setUpClass(cls):
@@ -155,25 +407,39 @@ class Streams(unittest.TestCase):
             def log_message(self, *a):
                 pass
 
+            def event(self, msg):
+                self.wfile.write(b"data: " + json.dumps(msg).encode() + b"\n\n")
+                self.wfile.flush()
+
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
-                self.send_response(200)
+                kind = self.path.split("/")[1]
+                self.send_response(400 if kind == "refuse" else 200)
                 self.end_headers()
-                if self.path == "/generate":
+                if kind == "refuse":
+                    self.wfile.write(b"too long")
+                elif kind == "stall":
+                    time.sleep(3)
+                elif kind == "trickle":
+                    with contextlib.suppress(OSError):
+                        for _ in range(30):
+                            self.event({"choices": [{"text": "a"}]})
+                            time.sleep(0.1)
+                elif self.path.endswith("/generate"):
                     for k in (1, 2, 3):
-                        msg = {"text": "x" * k, "meta_info": {"completion_tokens": k,
-                               "prompt_tokens": 42, "cached_tokens": 16}}
-                        self.wfile.write(b"data: " + json.dumps(msg).encode() + b"\n\n")
+                        self.event({"text": "x" * k, "meta_info": {
+                            "completion_tokens": k, "prompt_tokens": 42, "cached_tokens": 16}})
                 else:
                     for k in range(3):
-                        msg = {"choices": [{"text": "ab"[k % 2]}]}
-                        self.wfile.write(b"data: " + json.dumps(msg).encode() + b"\n\n")
-                    usage = {"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 3,
-                             "prompt_tokens_details": {"cached_tokens": 32}}}
-                    self.wfile.write(b"data: " + json.dumps(usage).encode() + b"\n\n")
-                self.wfile.write(b"data: [DONE]\n\n")
+                        self.event({"choices": [{"text": "ab"[k % 2]}]})
+                    self.event({"choices": [], "usage": {
+                        "prompt_tokens": 42, "completion_tokens": 3,
+                        "prompt_tokens_details": {"cached_tokens": 32}}})
+                with contextlib.suppress(OSError):
+                    self.wfile.write(b"data: [DONE]\n\n")
 
         cls.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        cls.srv.daemon_threads = True
         cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
@@ -182,12 +448,165 @@ class Streams(unittest.TestCase):
         cls.srv.shutdown()
 
     def test_openai(self):
-        r = E.Vllm().request(self.url, [1, 2], E.Config("x"))
+        r = E.Vllm().request(self.url + "/ok", [1, 2], E.Config("x"))
         self.assertEqual((r["cached_tokens"], r["prompt_tokens"], r["text"]), (32, 42, "aba"))
 
     def test_sglang(self):
-        r = E.Sglang().request(self.url, [1, 2], E.Config("x", engine="sglang"))
+        r = E.Sglang().request(self.url + "/ok", [1, 2], E.Config("x", engine="sglang"))
         self.assertEqual((r["cached_tokens"], r["completion_tokens"], r["text"]), (16, 3, "xxx"))
+
+    def test_a_stall_and_a_trickle_both_end_at_the_limit(self):
+        for kind in ("stall", "trickle"):
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(E.RequestFailed, "within"):
+                E.Vllm().request(f"{self.url}/{kind}", [1], E.Config("x"), timeout=0.6)
+            self.assertLess(time.monotonic() - t0, 1.5, kind)
+
+    def test_the_sessions_end_cuts_a_request(self):
+        b = B.Budget()
+        b.started, b.minutes = time.time(), 0.5 / 60
+        with mock.patch.object(E, "budget", b), self.assertRaises(B.OutOfTime):
+            E.Vllm().request(self.url + "/stall", [1], E.Config("x"))
+
+    def test_a_refusal_carries_the_engines_words(self):
+        with self.assertRaisesRegex(E.RequestFailed, "400.*too long"):
+            E.Vllm().request(self.url + "/refuse", [1], E.Config("x"))
+
+    def test_the_default_limit_is_5_minutes(self):
+        self.assertEqual(E.REQUEST_LIMIT_S, 300)
+
+
+FAKE = '''\
+#!{python}
+import http.server, os, signal, subprocess, sys, time
+print("fake engine", flush=True)
+if {dies}:
+    sys.exit("ValueError: simulated refusal")
+# A worker in its own session that ignores SIGTERM, the way an MPI worker outlives its server.
+subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
+                  "signal.SIG_IGN); time.sleep(60)"], start_new_session=True)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
+'''
+
+
+class Processes(unittest.TestCase):
+    """serving() and stop() with real processes. Every one started here is stopped by it."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.bin = pathlib.Path(d.name)
+        p = mock.patch.multiple(E, LOGS=self.bin / "logs", STOP_LIMIT_S=1, sleep=lambda s:
+                                time.sleep(0.05), card_used_mib=lambda: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def engine(self, dies=False):
+        f = self.bin / "vllm"
+        f.write_text(FAKE.format(python=sys.executable, dies=dies))
+        f.chmod(f.stat().st_mode | stat.S_IXUSR)
+        return E.Vllm(bin_dir=str(self.bin))
+
+    def test_a_worker_outside_the_group_is_stopped_too(self):
+        with E.serving(self.engine(), E.Config("t"), mock.Mock()) as (url, _):
+            time.sleep(0.3)
+            pid = next(p for p, (parent, g, _) in E.processes().items() if parent == os.getpid()
+                       and p == g)
+            mine = E.family(pid)
+            self.assertEqual(len(mine), 2)
+        self.assertEqual(E._live(mine), [])
+
+    def test_a_refused_start_is_data(self):
+        with self.assertRaises(E.StartFailed) as e:
+            with E.serving(self.engine(dies=True), E.Config("t"), mock.Mock()):
+                pass
+        self.assertIn("simulated refusal", " ".join(e.exception.info["log_tail"]))
+
+    def test_a_missing_command(self):
+        with self.assertRaises(E.NotInstalled):
+            with E.serving(E.Vllm(bin_dir=str(self.bin)), E.Config("t"), mock.Mock()):
+                pass
+
+    def test_a_card_still_in_use_stops_the_next_start(self):
+        ticks = iter(range(0, 1000, 10))
+        with mock.patch.multiple(E, card_used_mib=lambda: 9_000, clock=lambda: next(ticks)):
+            with self.assertRaisesRegex(E.StartFailed, "9,000 MiB"):
+                E.wait_for_empty_card("t")
+
+
+class SessionScript(unittest.TestCase):
+    """session.sh with stand-ins: does the pod stop however the steps end?"""
+
+    def go(self, python, left=600):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            b, m = d / "bin", d / "01" / "measure"
+            b.mkdir()
+            m.mkdir(parents=True)
+            for f in ("session.sh", "budget.py"):
+                (m / f).write_text((HERE / f).read_text())
+            calls = d / "calls"
+
+            def tool(name, body):
+                (b / name).write_text(body)
+                (b / name).chmod(0o755)
+            tool("runpodctl", f'#!/bin/bash\necho "runpodctl $*" >> "{calls}"\n')
+            tool("apt-get", "#!/bin/bash\n")
+            tool("fakepython", f'#!/bin/bash\necho "python $*" >> "{calls}"\n{python}\n')
+            tool("uv", f'#!/bin/bash\necho "uv $*" >> "{calls}"\nif [ "$1" = venv ]; then '
+                       f'mkdir -p "${{@: -1}}/bin" && ln -s "{b}/fakepython" "${{@: -1}}/bin/python"; fi\n')
+            # `timeout [-k N] LIMIT cmd...`, which macOS does not ship
+            tool("timeout", textwrap.dedent(f'''\
+                #!{sys.executable}
+                import os, signal, subprocess, sys
+                a = sys.argv[1:]
+                a = a[2:] if a[0] == "-k" else a
+                s = float(a[0].rstrip("m")) * (60 if a[0].endswith("m") else 1)
+                p = subprocess.Popen(a[1:], start_new_session=True)
+                try: sys.exit(p.wait(s))
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL); p.wait(); sys.exit(124)
+                '''))
+            limit = int(B.Budget().minutes * 60)
+            env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "HOME": str(d),
+                   "RUNPOD_POD_ID": "pod1", "SESSION_START": str(int(time.time()) - limit + left)}
+            r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
+                               text=True, timeout=60)
+            return r, calls.read_text() if calls.exists() else ""
+
+    def test_finished(self):
+        r, calls = self.go("exit 0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls.count("runpodctl pod stop pod1"), 1)
+        self.assertLess(calls.index("run.py prepare"), calls.index(" all"))
+        for line in ("torch==2.9.1 torchvision tensorrt_llm==1.2.1", "--torch-backend=cu130",
+                     "--extra-index-url https://pypi.nvidia.com", "-e "):
+            self.assertIn(line, calls)
+
+    def test_smoke_fails(self):
+        r, calls = self.go('case "$*" in *" all") exit 1;; esac')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("runpodctl pod stop pod1", calls)
+
+    def test_vllm_does_not_install(self):
+        r, calls = self.go('case "$*" in *prepare*) exit 1;; esac')
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(" all", calls)
+        self.assertIn("runpodctl pod stop pod1", calls)
+
+    def test_something_hangs(self):
+        r, calls = self.go('case "$*" in *" all") sleep 50;; esac', left=4)
+        self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+        self.assertIn("runpodctl pod stop pod1", calls)
+
+    def test_no_time_left(self):
+        r, calls = self.go("exit 0", left=-5)
+        self.assertNotIn("uv", calls)
+        self.assertIn("runpodctl pod stop pod1", calls)
 
 
 if __name__ == "__main__":
