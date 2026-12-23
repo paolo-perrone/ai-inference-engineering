@@ -4,16 +4,36 @@ The clock starts when the machine does: SESSION_START (seconds since 1970) in th
 environment, or the first command that opens it. The session ends at 530 minutes or at
 $6.10, whichever comes first. The price counts the card and the disk, because Runpod bills
 $0.10 per GB a month for a running disk, about 1.4 cents an hour for 100 GB.
+
+A Runpod pod that stops keeps its volume, mounted at /workspace, and loses everything else.
+The session ends by stopping the pod, so nothing may be measured anywhere else.
 """
 import json
 import os
+import pathlib
+import sys
 import time
 
 MINUTES, COST = 530, 6.10
 GPU_PER_HOUR, DISK_GB, DISK_PER_GB_MONTH = 0.69, 110, 0.10
 HOURS_PER_MONTH = 730
 
+VOLUME = "/workspace"
+MOUNTED = os.path.ismount   # with no volume, /workspace is a folder on the disk that is lost
+
 wall = time.time            # simulate.py replaces it
+
+
+def lost_when_stopped(folder):
+    """Why results in `folder` would not survive the pod's stop, or None when they would."""
+    if not os.environ.get("RUNPOD_POD_ID"):
+        return None                             # not a pod: nothing stops this machine
+    folder, volume = pathlib.Path(folder).resolve(), pathlib.Path(VOLUME).resolve()
+    if volume != folder and volume not in folder.parents:
+        return f"{folder} is erased when the pod stops: put the repository under {VOLUME}"
+    if not MOUNTED(VOLUME):
+        return f"no volume disk is mounted at {VOLUME}, so it is erased when the pod stops"
+    return None
 
 
 class OutOfTime(BaseException):
@@ -52,3 +72,10 @@ class Budget:
         m = self.used() / 60
         return (f"{m:.0f} of {self.minutes:.0f} minutes used, "
                 f"${m / 60 * self.per_hour:.2f} at ${self.per_hour:.3f} an hour with the disk")
+
+
+if __name__ == "__main__":                      # session.sh asks before it does anything
+    problem = lost_when_stopped(pathlib.Path(__file__).parent)
+    if problem:
+        sys.exit(f"refused: {problem}")
+    print(int(Budget().minutes * 60))           # the session's limit, in seconds

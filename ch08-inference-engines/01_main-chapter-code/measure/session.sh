@@ -3,6 +3,10 @@
 #
 #   tmux new -d -s ch08 'SESSION_START=<when the pod was created, date +%s> bash session.sh'
 #
+# The pod needs a volume disk at /workspace with this repository on it. Stopping a pod erases
+# everything outside its volume, results included, so the script refuses to start anywhere
+# else, before it installs or measures anything.
+#
 # It ends at 530 minutes or $6.10, whichever comes first (budget.py), counted from
 # SESSION_START, and it stops the pod however it ends: finished, failed, or out of time.
 # Set the pod's own stop time (stopAt) to the same moment when you create it: Runpod then
@@ -18,12 +22,22 @@ if [ -r /proc/1/environ ]; then
 fi
 export SESSION_START=${SESSION_START:-$(( $(date +%s) - $(ps -o etimes= -p 1 | tr -d ' ') ))}
 export HF_HOME=${HF_HOME:-$HOME/hf} PYTHONDONTWRITEBYTECODE=1
+# The limit in seconds, or a refusal when the results would not survive the stop.
+LIMIT=$(python3 budget.py) || { echo "nothing was started, and the pod is still running"; exit 2; }
+# The environments and the models can be lost; the results, beside this script, cannot.
 V=$HOME/venvs M=$HOME/models LOG=$HERE/results/logs
 mkdir -p "$V" "$M" "$LOG"
 
 stop_machine() {
-  tar czf "$HERE/ch08-results.tgz" --exclude m05-trace --exclude adapters results 2>/dev/null
-  echo "$(date -u +%FT%TZ) stopping the pod; results in $HERE/ch08-results.tgz"
+  # The archive is a convenience: the files it holds are already on the volume, so a failed
+  # archive loses nothing, and a pod left running for it would pass the session's limit.
+  if tar czf "$HERE/ch08-results.tgz" --exclude m05-trace --exclude adapters results; then
+    echo "results in $HERE/ch08-results.tgz"
+  else
+    echo "no archive could be written: the results are the files in $HERE/results"
+  fi
+  sync
+  echo "$(date -u +%FT%TZ) stopping the pod"
   [ -n "${RUNPOD_POD_ID:-}" ] || { echo "RUNPOD_POD_ID is not set: STOP THE MACHINE BY HAND"; return; }
   runpodctl pod stop "$RUNPOD_POD_ID" || runpodctl stop pod "$RUNPOD_POD_ID" ||
     echo "the pod did not stop: STOP THE MACHINE BY HAND"
@@ -32,7 +46,6 @@ stop_machine() {
 if [ "${1:-}" != steps ]; then
   # The outer half holds the hard limit, apart from run.py's own: `timeout` ends the steps
   # even when an install or a script hangs, and the pod stops whatever they returned.
-  LIMIT=$(python3 -c "import budget; print(int(budget.Budget().minutes * 60))") || LIMIT=0
   LEFT=$(( SESSION_START + LIMIT - $(date +%s) ))
   CODE=1
   if [ "$LEFT" -gt 0 ]; then
@@ -60,7 +73,7 @@ install_vllm() {
 }
 install_sglang() {
   uv venv -q --python 3.12 "$V/sglang" &&
-  uv pip install -q -p "$V/sglang" --prerelease=allow sglang==0.5.20 --torch-backend=cu130
+  uv pip install -q -p "$V/sglang" sglang==0.5.20 --torch-backend=cu130
 }
 install_trtllm() {
   # NVIDIA's install page at 1.2.1: PyTorch 2.9.1 built for CUDA 13.0, and OpenMPI. PyPI's

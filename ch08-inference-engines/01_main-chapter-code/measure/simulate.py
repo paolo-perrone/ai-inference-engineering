@@ -234,7 +234,7 @@ def simulated(card, folder, checkpoint=True):
              (run, "processors", lambda: {"usable": 12}), (run, "installed", lambda a: {}),
              (run, "card", lambda: {"name": "simulated", "driver": "595.00", "memory": "0"}),
              (run, "together", card.together), (run, "Streams", NoStreams),
-             (run, "held", lambda url: {"server_resident": 4 * 2**30, "container_used": None,
+             (run, "held", lambda url: {"server": 4 * 2**30, "container": None,
                                         "machine_available": None}),
              (run, "make_adapter", lambda *a, **k: None),
              (run, "kernel_table", lambda *a, **k: {"top_kernels": []}),

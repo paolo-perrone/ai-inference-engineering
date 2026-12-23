@@ -213,6 +213,17 @@ class Clock(unittest.TestCase):
                 self.assertEqual(B.Budget(p).used(), 600)
                 self.assertEqual(B.Budget(p).started, 4_000)
 
+    def test_a_folder_the_stop_erases(self):
+        with mock.patch.dict(os.environ, RUNPOD_POD_ID="pod1"), \
+                mock.patch.object(B, "MOUNTED", lambda p: True):
+            self.assertIsNone(B.lost_when_stopped("/workspace/book/measure"))
+            self.assertIn("erased", B.lost_when_stopped("/root/book/measure"))
+            self.assertIn("erased", B.lost_when_stopped("/workspace-2/book"))
+            with self.assertRaisesRegex(SystemExit, "refused"):
+                quiet(run.main, ["m01"])
+        with mock.patch.dict(os.environ, RUNPOD_POD_ID=""):
+            self.assertIsNone(B.lost_when_stopped("/root/book/measure"))
+
     def test_stops_before_work_it_cannot_finish(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(B, "wall", lambda: 0.0), \
                 mock.patch.dict(os.environ, SESSION_START="0"):
@@ -398,6 +409,61 @@ class Failures(unittest.TestCase):
         self.assertTrue(self.arms("m07")["level2"]["ok"])
 
 
+    def test_smoke_answers_for_one_machine(self):
+        for start, starts in (("100", 3), ("100", 0), ("5000", 3)):
+            with mock.patch.dict(os.environ, SESSION_START=start):
+                self.assertEqual(len(self.go(["smoke"]).starts), starts)
+        self.assertEqual(len(list((self.dir / "earlier").iterdir())), 1)
+
+    def sleep_test(self, pinned_gib, cached_gib):
+        """m07 with the real memory readers over a made-up host: 4 GiB held by the server,
+        `pinned_gib` more while it sleeps, and `cached_gib` of files the system may drop."""
+        g, asleep = 2**30, [False]
+        real_held = run.held
+        self.go(["m01"])
+
+        def read(path):
+            used = (4 + pinned_gib * asleep[0]) * g
+            return {"/sys/fs/cgroup/memory.current": str(int(used + cached_gib * g)),
+                    "/sys/fs/cgroup/memory.stat": f"anon {int(used - g)}\nfile "
+                                                  f"{int((cached_gib + 1) * g)}\nshmem {g}",
+                    "/proc/9/smaps_rollup": f"Rss: {int(60 * g / 1024)} kB\nPss_Anon: "
+                                            f"{int(used / 1024)} kB\nPss_File: {40 * 2**20} kB",
+                    "/proc/meminfo": f"MemAvailable: {int((80 * g - used) / 1024)} kB"}.get(path, "")
+        card = Z.Card()
+        with Z.simulated(card, self.dir):
+            post = E.post
+
+            def watch(url, *a, **k):
+                asleep[0] = "/sleep" in url
+                return post(url, *a, **k)
+            with mock.patch.multiple(run, held=real_held, _read=read, server_pid=lambda p: 9), \
+                    mock.patch.multiple(E, post=watch, family=lambda p: {(9, "t")}):
+                quiet(run.main, ["m07"])
+        return self.arms("m07")
+
+    def test_cached_files_do_not_count_as_memory_in_use(self):
+        a = self.sleep_test(pinned_gib=5, cached_gib=40)
+        self.assertEqual((a["level1"]["gib_needed"], a["level1"]["gib_held"]), (9, 5))
+        self.assertTrue(a["level1"]["fits_16_gib_instance"])
+        self.assertNotIn("level2", a)
+        self.assertEqual(set(a["level1"]["rounds"][0]["asleep_gib"]),
+                         {"server", "container", "machine_available"})
+
+    def test_memory_really_held_does_not_fit(self):
+        a = self.sleep_test(pinned_gib=15, cached_gib=0)
+        self.assertEqual(a["level1"]["gib_needed"], 19)
+        self.assertFalse(a["level1"]["fits_16_gib_instance"])
+        self.assertTrue(a["level2"]["ok"])
+
+    def test_pinned_memory_the_programs_do_not_show(self):
+        """Then the memory the machine lost is what tells."""
+        g = 2**30
+        r = run.asleep_costs({"server": 4 * g, "container": 4 * g, "machine_available": 80 * g},
+                             {"server": 4 * g, "container": 4 * g, "machine_available": 65 * g})
+        self.assertEqual((r["held_gib"], r["in_use_gib"]), (15, 19))
+
+
 class Streaming(unittest.TestCase):
     """The streaming readers and the request limit, against a local server."""
 
@@ -541,14 +607,21 @@ class Processes(unittest.TestCase):
 class SessionScript(unittest.TestCase):
     """session.sh with stand-ins: does the pod stop however the steps end?"""
 
-    def go(self, python, left=600):
+    def go(self, python, left=600, place="volume", mounted=True, tar=None):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
-            b, m = d / "bin", d / "01" / "measure"
+            b, m = d / "bin", d / place / "01" / "measure"
             b.mkdir()
             m.mkdir(parents=True)
-            for f in ("session.sh", "budget.py"):
-                (m / f).write_text((HERE / f).read_text())
+            (d / "volume").mkdir(exist_ok=True)
+            (m / "session.sh").write_text((HERE / "session.sh").read_text())
+            # The same file with a stand-in for the volume Runpod mounts at /workspace.
+            code = (HERE / "budget.py").read_text()
+            for old, new in (('VOLUME = "/workspace"', f'VOLUME = "{d / "volume"}"'),
+                             ("MOUNTED = os.path.ismount", f"MOUNTED = lambda p: {mounted}")):
+                self.assertEqual(code.count(old), 1)
+                code = code.replace(old, new)
+            (m / "budget.py").write_text(code)
             calls = d / "calls"
 
             def tool(name, body):
@@ -556,6 +629,8 @@ class SessionScript(unittest.TestCase):
                 (b / name).chmod(0o755)
             tool("runpodctl", f'#!/bin/bash\necho "runpodctl $*" >> "{calls}"\n')
             tool("apt-get", "#!/bin/bash\n")
+            if tar:
+                tool("tar", tar)
             tool("fakepython", f'#!/bin/bash\necho "python $*" >> "{calls}"\n{python}\n')
             tool("uv", f'#!/bin/bash\necho "uv $*" >> "{calls}"\nif [ "$1" = venv ]; then '
                        f'mkdir -p "${{@: -1}}/bin" && ln -s "{b}/fakepython" "${{@: -1}}/bin/python"; fi\n')
@@ -576,12 +651,14 @@ class SessionScript(unittest.TestCase):
                    "RUNPOD_POD_ID": "pod1", "SESSION_START": str(int(time.time()) - limit + left)}
             r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
                                text=True, timeout=60)
+            self.kept = sorted(p.name for p in m.glob("*.tgz"))
             return r, calls.read_text() if calls.exists() else ""
 
     def test_finished(self):
         r, calls = self.go("exit 0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(calls.count("runpodctl pod stop pod1"), 1)
+        self.assertEqual(self.kept, ["ch08-results.tgz"])
         self.assertLess(calls.index("run.py prepare"), calls.index(" all"))
         for line in ("torch==2.9.1 torchvision tensorrt_llm==1.2.1", "--torch-backend=cu130",
                      "--extra-index-url https://pypi.nvidia.com", "-e "):
@@ -601,6 +678,20 @@ class SessionScript(unittest.TestCase):
     def test_something_hangs(self):
         r, calls = self.go('case "$*" in *" all") sleep 50;; esac', left=4)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+        self.assertIn("runpodctl pod stop pod1", calls)
+
+    def test_off_the_volume_nothing_starts(self):
+        """A stopped pod erases every place but its volume, so nothing runs, or stops, there."""
+        for kw, words in (({"place": "root"}, "erased when the pod stops"),
+                          ({"mounted": False}, "no volume disk is mounted")):
+            r, calls = self.go("exit 0", **kw)
+            self.assertEqual((r.returncode, calls), (2, ""), kw)
+            self.assertIn(words, r.stderr)
+            self.assertIn("still running", r.stdout)
+
+    def test_a_failed_archive_still_stops_the_pod(self):
+        r, calls = self.go("exit 0", tar="#!/bin/bash\nexit 1\n")
+        self.assertIn("the results are the files in", r.stdout)
         self.assertIn("runpodctl pod stop pod1", calls)
 
     def test_no_time_left(self):

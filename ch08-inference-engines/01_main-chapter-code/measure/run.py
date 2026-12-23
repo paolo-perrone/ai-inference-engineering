@@ -107,14 +107,16 @@ class Result:
     def __init__(self, name, a, wanted):
         self.name, self.a, self.wanted = name, a, list(wanted)
         old = read_result(name)
-        if old and (a.fresh or old.get("versions") != versions(a)):
+        # The smoke run answers for one machine: a new session start asks it again.
+        moved = name == "smoke" and old and old.get("session_started") != E.budget.started
+        if old and (a.fresh or moved or old.get("versions") != versions(a)):
             keep = E.RESULTS / "earlier"
             keep.mkdir(parents=True, exist_ok=True)
             (E.RESULTS / f"{name}.json").rename(keep / f"{name}-{int(time.time())}.json")
             old = None
         self.data = old or {"id": name, "title": TITLES[name], "versions": versions(a),
                             "prediction": PREDICTIONS.get(name), "arms": {}, "commands": [],
-                            "runs": []}
+                            "session_started": E.budget.started, "runs": []}
         self.run = {"argv": sys.argv, "started_utc": E.stamp(), "host": host(),
                     "card": card(), "installed": installed(a)}
         self.data["runs"].append(self.run)
@@ -199,11 +201,19 @@ def memory_limit():
     return min(limits + [x for x in (meminfo("MemTotal"),) if x], default=None)
 
 
-def memory_used():
-    """Bytes this container holds now, by its own accounting, or None outside one."""
-    v = _read("/sys/fs/cgroup/memory.current") or _read(
-        "/sys/fs/cgroup/memory/memory.usage_in_bytes")
-    return int(v) if v.isdigit() else None
+def memory_in_use():
+    """Bytes this container's programs hold, or None outside one.
+
+    Its anonymous and shared memory, from memory.stat. The container's total also counts
+    cached files, which the system gives back when a program asks, and hours of loading
+    15 GB of weights fill it with them.
+    """
+    if _read("/sys/fs/cgroup/memory.current"):          # absent on the machine's own root
+        stat, names = _read("/sys/fs/cgroup/memory.stat"), ("anon", "shmem")
+    else:
+        stat, names = _read("/sys/fs/cgroup/memory/memory.stat"), ("total_rss", "total_shmem")
+    held = dict(line.split() for line in stat.splitlines() if len(line.split()) == 2)
+    return sum(int(held.get(n, 0)) for n in names) if names[0] in held else None
 
 
 def processors():
@@ -1025,11 +1035,14 @@ def m06(a):
 # ------------------------------------------------------------------ m07, sleep and wake
 
 def resident(pid_of_group):
-    """Resident memory of the server's own processes, in bytes."""
+    """Bytes the server's own processes hold: anonymous and shared memory, never the files
+    they map. Memory that several of them share is split between them, so it counts once."""
     total = 0
     for pid, _ in E.family(pid_of_group):
-        m = re.search(r"^VmRSS:\s+(\d+)", _read(f"/proc/{pid}/status"), re.M)
-        total += int(m.group(1)) * 1024 if m else 0
+        rows = re.findall(r"^(?:Pss_Anon|Pss_Shmem):\s+(\d+)",
+                          _read(f"/proc/{pid}/smaps_rollup"), re.M) or \
+            re.findall(r"^(?:RssAnon|RssShmem):\s+(\d+)", _read(f"/proc/{pid}/status"), re.M)
+        total += sum(map(int, rows)) * 1024
     return total
 
 
@@ -1043,12 +1056,32 @@ def server_pid(port):
 
 
 def held(url):
-    """What sleeping costs the host, read 3 ways, because none of them is complete: pinned
-    memory can be missing from a process's resident size, a container's own count can leave
-    the driver's pages out, and the machine's free memory includes its neighbours."""
+    """The host's memory in use, read 3 ways, because none of them is complete: pinned memory
+    can be missing from a process's own count and from its container's, and the machine's
+    available memory moves with its neighbours. None of the 3 counts cached files."""
     pid = server_pid(url.rsplit(":", 1)[1])
-    return {"server_resident": resident(pid) if pid else None, "container_used": memory_used(),
+    return {"server": resident(pid) if pid else None, "container": memory_in_use(),
             "machine_available": meminfo("MemAvailable")}
+
+
+def asleep_costs(before, asleep):
+    """One round's readings in GiB: how much each grew, and what is in use while asleep.
+
+    `in_use` is the larger of 2 answers: what the programs hold by their own count, and what
+    they held awake plus the memory the machine lost, which covers pinned memory that the
+    first one misses.
+    """
+    known = [k for k in before if before[k] is not None and asleep[k] is not None]
+    grew = {k: (asleep[k] - before[k]) * (-1 if k == "machine_available" else 1) for k in known}
+    awake = max([before[k] or 0 for k in ("server", "container")])
+    now = max([asleep[k] or 0 for k in ("server", "container")])
+
+    def gib(x):
+        return round(x / 2**30, 2)
+    return {"asleep_gib": {k: gib(asleep[k]) for k in known},
+            "grew_gib": {k: gib(v) for k, v in grew.items()},
+            "held_gib": gib(max(grew.values())) if grew else None,
+            "in_use_gib": gib(max(now, awake + grew.get("machine_available", 0)))}
 
 
 def m07(a):
@@ -1074,16 +1107,8 @@ def m07(a):
             E.post(url + "/wake_up?tags=weights", {})
             E.post(url + "/collective_rpc", {"method": "reload_weights"})
             E.post(url + "/wake_up?tags=kv_cache", {})
-        row = {"sleep_s": round(slept, 3), "wake_s": round(E.clock() - t0, 3)}
-        grew = [(asleep[k] - before[k]) * (-1 if k == "machine_available" else 1)
-                for k in before if before[k] is not None and asleep[k] is not None]
-        row["gib_held"] = {k: round((asleep[k] - before[k]) / 2**30 *
-                                    (-1 if k == "machine_available" else 1), 2)
-                           for k in before if before[k] is not None and asleep[k] is not None}
-        row["gib_asleep"] = round(max([asleep[k] or 0 for k in ("server_resident",
-                                                                "container_used")]) / 2**30, 2)
-        row["gib_grew_most"] = round(max(grew) / 2**30, 2) if grew else None
-        return row
+        return {"sleep_s": round(slept, 3), "wake_s": round(E.clock() - t0, 3),
+                **asleep_costs(before, asleep)}
 
     def level1(entry):
         rounds = entry["rounds"] = []
@@ -1096,11 +1121,11 @@ def m07(a):
                 rounds.append(row)
                 res.save()
         entry["wake_s"] = med([r["wake_s"] for r in rounds])
-        entry["gib_held"] = max(r["gib_grew_most"] or 0 for r in rounds)
+        # Medians, so one round that a neighbour on the machine disturbed decides nothing.
+        entry["gib_held"] = med([r["held_gib"] for r in rounds])["median"]
+        entry["gib_needed"] = med([r["in_use_gib"] for r in rounds])["median"]
         # 2 GiB stay free for the system on the small instance: this fixture's choice.
-        need = max(entry["gib_held"], max(r["gib_asleep"] for r in rounds))
-        entry["gib_needed"] = need
-        entry["fits_16_gib_instance"] = need <= SMALL_INSTANCE_GIB - 2
+        entry["fits_16_gib_instance"] = entry["gib_needed"] <= SMALL_INSTANCE_GIB - 2
 
     def level2(entry):
         with started(ad, c, res, entry) as (url, _):
@@ -1269,6 +1294,7 @@ def measured(name, arms):
                        f"{ {k: m(v, 'cached_tokens') for k, v in e['summary'].items()} }")
         elif name == "m07":
             out.append(rows(key, e, ("wake s", ("wake_s",)), ("GiB held", ("gib_held",)),
+                            ("GiB in use asleep", ("gib_needed",)),
                             ("fits 16 GiB", ("fits_16_gib_instance",))))
         elif name == "m08":
             out.append(f"{key}: share {e['share']}, alone "
@@ -1352,6 +1378,9 @@ def main(argv=None):
         report(a)
         return 0
     if not a.dry_run:
+        problem = B.lost_when_stopped(E.RESULTS)
+        if problem:
+            raise SystemExit(f"refused: {problem}")
         E.budget = B.Budget(E.RESULTS / "session.json", a.stop_after, a.max_cost, a.price)
     try:
         if a.id == "prepare":
