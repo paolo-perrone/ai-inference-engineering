@@ -415,27 +415,31 @@ class Failures(unittest.TestCase):
                 self.assertEqual(len(self.go(["smoke"]).starts), starts)
         self.assertEqual(len(list((self.dir / "earlier").iterdir())), 1)
 
-    def sleep_test(self, pinned_gib, cached_gib):
+    def sleep_test(self, pinned_gib, cached_gib=0, kept=True, shown=True):
         """m07 with the real memory readers over a made-up host: 4 GiB held by the server,
-        `pinned_gib` more while it sleeps, and `cached_gib` of files the system may drop."""
-        g, asleep = 2**30, [False]
+        `pinned_gib` more from its first sleep on, and `cached_gib` of files the system may
+        drop. `kept` is vLLM 0.30.0, which never gives the pinned memory back; without it
+        every wake does. `shown` is whether the programs' own counts include it."""
+        g, asleep, slept = 2**30, [False], [False]
         real_held = run.held
         self.go(["m01"])
 
         def read(path):
-            used = (4 + pinned_gib * asleep[0]) * g
+            pinned = pinned_gib * (asleep[0] or (kept and slept[0]))
+            used, lost = (4 + pinned * shown) * g, (4 + pinned) * g
             return {"/sys/fs/cgroup/memory.current": str(int(used + cached_gib * g)),
                     "/sys/fs/cgroup/memory.stat": f"anon {int(used - g)}\nfile "
                                                   f"{int((cached_gib + 1) * g)}\nshmem {g}",
                     "/proc/9/smaps_rollup": f"Rss: {int(60 * g / 1024)} kB\nPss_Anon: "
                                             f"{int(used / 1024)} kB\nPss_File: {40 * 2**20} kB",
-                    "/proc/meminfo": f"MemAvailable: {int((80 * g - used) / 1024)} kB"}.get(path, "")
+                    "/proc/meminfo": f"MemAvailable: {int((80 * g - lost) / 1024)} kB"}.get(path, "")
         card = Z.Card()
         with Z.simulated(card, self.dir):
             post = E.post
 
             def watch(url, *a, **k):
                 asleep[0] = "/sleep" in url
+                slept[0] = slept[0] or asleep[0]
                 return post(url, *a, **k)
             with mock.patch.multiple(run, held=real_held, _read=read, server_pid=lambda p: 9), \
                     mock.patch.multiple(E, post=watch, family=lambda p: {(9, "t")}):
@@ -450,11 +454,19 @@ class Failures(unittest.TestCase):
         self.assertEqual(set(a["level1"]["rounds"][0]["asleep_gib"]),
                          {"server", "container", "machine_available"})
 
-    def test_memory_really_held_does_not_fit(self):
-        a = self.sleep_test(pinned_gib=15, cached_gib=0)
-        self.assertEqual(a["level1"]["gib_needed"], 19)
-        self.assertFalse(a["level1"]["fits_16_gib_instance"])
-        self.assertTrue(a["level2"]["ok"])
+    def test_memory_kept_after_the_first_wake_counts_in_every_round(self):
+        """The reviewer's 2 rows, and the same host giving the memory back on every wake."""
+        for kept in (True, False):
+            for shown in (True, False):
+                with self.subTest(kept=kept, shown=shown):
+                    for name in ("m01", "m07"):
+                        (self.dir / f"{name}.json").unlink(missing_ok=True)
+                    a = self.sleep_test(15, kept=kept, shown=shown)
+                    one = a["level1"]
+                    self.assertEqual([r["held_gib"] for r in one["rounds"]], [15] * 5)
+                    self.assertEqual((one["gib_held"], one["gib_needed"]), (15, 19))
+                    self.assertFalse(one["fits_16_gib_instance"])
+                    self.assertTrue(a["level2"]["ok"])
 
     def test_pinned_memory_the_programs_do_not_show(self):
         """Then the memory the machine lost is what tells."""

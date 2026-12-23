@@ -1067,6 +1067,12 @@ def held(url):
 def asleep_costs(before, asleep):
     """One round's readings in GiB: how much each grew, and what is in use while asleep.
 
+    `before` is the reading taken before the server's first sleep, the same one for every
+    round. vLLM 0.30.0 copies the weights to pinned host memory and on waking only drops its
+    reference (device_allocator/cumem.py, wake_up), so PyTorch keeps the memory for the next
+    sleep. A round compared with the moment before its own sleep would read about 0 from the
+    second one on.
+
     `in_use` is the larger of 2 answers: what the programs hold by their own count, and what
     they held awake plus the memory the machine lost, which covers pinned memory that the
     first one misses.
@@ -1096,8 +1102,7 @@ def m07(a):
     res = Result("m07", a, ["level1"])
     first = turns[0]["ids"]
 
-    def nap(url, level):
-        before = held(url)
+    def nap(url, level, before):
         t0 = E.clock()
         E.post(url + f"/sleep?level={level}", {})
         slept, asleep, t0 = E.clock() - t0, held(url), E.clock()
@@ -1114,8 +1119,9 @@ def m07(a):
         rounds = entry["rounds"] = []
         with started(ad, c, res, entry) as (url, _):
             E.send(ad, url, c, ids=first, max_tokens=SHORT)
+            before = entry["bytes_before_first_sleep"] = held(url)
             for _ in range(RUNS):
-                row = nap(url, 1)
+                row = nap(url, 1, before)
                 r = E.send(ad, url, c, ids=first, max_tokens=SHORT)
                 row["first_turn_after"] = {k: r[k] for k in ("cached_tokens", "ttft_s")}
                 rounds.append(row)
@@ -1130,7 +1136,8 @@ def m07(a):
     def level2(entry):
         with started(ad, c, res, entry) as (url, _):
             E.send(ad, url, c, ids=turns[0]["ids"][:SMOKE_TOKENS], max_tokens=SHORT)
-            entry["rounds"] = [nap(url, 2) for _ in range(RUNS)]
+            before = entry["bytes_before_first_sleep"] = held(url)
+            entry["rounds"] = [nap(url, 2, before) for _ in range(RUNS)]
             r = E.send(ad, url, c, ids=mini(tok))
             entry["answers_after"] = r["text"][:200]
         entry["wake_s"] = med([r["wake_s"] for r in entry["rounds"]])
