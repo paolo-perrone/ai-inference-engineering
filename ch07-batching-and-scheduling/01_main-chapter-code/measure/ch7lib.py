@@ -6,7 +6,6 @@ source (the PyPI sdist, sha256 5f8f4e89...ef62b), file and line given beside eac
 """
 import json
 import math
-import random
 import re
 import statistics
 import threading
@@ -220,6 +219,29 @@ def parse_stream_line(line):
 # Per-request numbers, defined the way vllm bench serve defines them (serve.py:619)
 # ---------------------------------------------------------------------------------------
 
+def token_gaps(rec):
+    """Per-token gaps as (time of the later chunk, seconds per token), one per chunk after the first."""
+    times = rec.get("chunk_times") or []
+    toks = rec.get("chunk_tokens") or [1] * len(times)
+    return [(t1, (t1 - t0) / max(k, 1)) for t0, t1, k in zip(times, times[1:], toks[1:])]
+
+
+def late_gap(rec, k=80):
+    """Median gap over a request's last k tokens: its decode step once prefills are over."""
+    g = [x for _, x in token_gaps(rec)]
+    return statistics.median(g[-k:]) if g else None
+
+
+def gaps_between(rec, t0, t1):
+    """The request's per-token gaps whose chunk landed inside (t0, t1]."""
+    return [x for t, x in token_gaps(rec) if t0 < t <= t1]
+
+
+def recovered(text, value):
+    """True when the planted value appears in the answer's text."""
+    return bool(text) and str(value) in text
+
+
 def request_numbers(rec):
     """TTFT, TPOT, end-to-end and inter-token gaps for one streamed request, in seconds."""
     times = rec.get("chunk_times") or []
@@ -266,36 +288,31 @@ def steady_window_throughput(recs):
 # Traffic
 # ---------------------------------------------------------------------------------------
 
-def arrival_schedule(traffic, seed):
-    """The replay's fixed arrival schedule: (time in seconds, kind, session, index).
+def replay_schedule(paste_at, offsets, with_paste=True):
+    """The replay's fixed schedule: (seconds after the run starts, kind, session).
 
-    Each session sends follow-ups with exponential gaps of the configured mean, seeded, so
-    the same seed gives the same schedule on every card. The cold paste lands once, at its
-    configured time. Every value comes from traffic.json; the ones the draft does not
-    define are marked there and listed by `run.py <id> --dry-run`.
+    The paste lands at `paste_at`; session s sends its one follow-up at paste_at + offsets[s].
+    A control run sends the same follow-ups at the same moments with no paste.
     """
-    rng = random.Random(seed)
-    paste_at = float(traffic["paste_at_s"]["value"])
-    ev = [(paste_at, "paste", None, 0)]
-    gap = float(traffic["followup_mean_gap_s"]["value"])
-    dur = float(traffic["replay_duration_s"]["value"])
-    counts = []
-    for s in range(int(traffic["sessions"]["value"])):
-        t, i = 0.0, 0
-        while True:
-            t += rng.expovariate(1.0 / gap)
-            if t > dur:
-                break
-            ev.append((round(t, 3), "followup", s, i))
-            i += 1
-        counts.append(i)
-    # One follow-up pinned just after the paste lands, so every run has a follow-up that
-    # queues behind the paste's prefill. On seed 7 the nearest random one arrives about 2 s
-    # before that prefill ends, and the p99 the chapter predicts never shows.
-    pin = float(traffic.get("followup_pinned_after_paste_s", {"value": 0})["value"])
-    if pin > 0:
-        ev.append((round(paste_at + pin, 3), "followup", 0, counts[0]))
-    return sorted(ev, key=lambda e: (e[0], e[1], -1 if e[2] is None else e[2]))
+    ev = [(round(paste_at + o, 3), "followup", s) for s, o in enumerate(offsets)]
+    if with_paste:
+        ev.append((round(paste_at, 3), "paste", None))
+    return sorted(ev, key=lambda e: (e[0], e[1] != "paste"))
+
+
+def blocks(n_tokens, block=16):
+    """Cache blocks n tokens take: vLLM allocates whole blocks of `block` tokens."""
+    return -(-int(n_tokens) // block)
+
+
+def min_cached(shared_tokens, block=16):
+    """The fewest cached tokens a warm request may report before its run is rejected.
+
+    vLLM reuses only whole blocks and always computes a prompt's last token, so a request
+    whose first `shared_tokens` were cached by an earlier one reports at least the whole
+    blocks of them less one block. 120,000 + 8,192 gives 128,176, the plan's rule.
+    """
+    return (int(shared_tokens) // block) * block - block
 
 
 def tile(base, n, rotate=0, header=()):
@@ -351,7 +368,7 @@ def stream_request(url, model, prompt_ids, max_tokens, priority=None, cache_salt
         body["cache_salt"] = cache_salt
     rec = {"tag": tag, "prompt_tokens_sent": len(prompt_ids), "max_tokens": max_tokens,
            "send_t": None, "chunk_times": [], "chunk_tokens": [], "tokens": 0,
-           "usage": None, "server_metrics": None, "error": None}
+           "usage": None, "server_metrics": None, "error": None, "text": "", "cached_tokens": None}
     req = urllib.request.Request(url.rstrip("/") + "/v1/completions",
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -374,9 +391,13 @@ def stream_request(url, model, prompt_ids, max_tokens, priority=None, cache_salt
                     k = len(ch[0].get("token_ids") or []) or 1
                     rec["chunk_times"].append(now)
                     rec["chunk_tokens"].append(k)
+                    if len(rec["text"]) < 400:
+                        rec["text"] += ch[0].get("text") or ""
     except Exception as e:  # noqa: BLE001 - a failed request is a recorded result
         rec["error"] = f"{type(e).__name__}: {e}"
     rec["tokens"] = (rec["usage"] or {}).get("completion_tokens") or sum(rec["chunk_tokens"])
+    # prompt_tokens_details needs --enable-prompt-tokens-details (launchers/cli_args.py:132)
+    rec["cached_tokens"] = ((rec["usage"] or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
     return rec
 
 
