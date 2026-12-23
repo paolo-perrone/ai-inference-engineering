@@ -1,0 +1,11 @@
+[project]
+name = "beneath"
+version = "0.1.0"
+description = "Chapter 8's pass-through attention backend plugin for vLLM 0.30.0"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+beneath = "beneath:register"
+
+[tool.setuptools]
+py-modules = ["beneath"]
