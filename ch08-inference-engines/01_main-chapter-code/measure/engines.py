@@ -596,6 +596,14 @@ def cpu_list(n, siblings=None, allowed=None):
     return ",".join(map(str, sorted(out))) if len(out) == n else None
 
 
+def search_path(ad):
+    """The engine's own bin/ first. The engines are started by full path, and FlashInfer
+    compiles kernels at startup with the `ninja` that is installed beside them: with that
+    folder off the path, vLLM 0.30.0 loads its weights and then exits (seen on the L4)."""
+    here = os.environ.get("PATH", os.defpath)
+    return f"{ad.bin_dir}{os.pathsep}{here}" if ad.bin_dir else here
+
+
 def processes():
     """Every live process as {pid: (parent, group, start time)}; the dead ones left out."""
     out = {}
@@ -680,7 +688,7 @@ def serving(ad, c, runlog, beside=False, health="/health"):
     log_path = LOGS / f"{c.name}.log"
     log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                            env={**os.environ, **env_add})
+                            env={**os.environ, **env_add, "PATH": search_path(ad)})
     url = f"http://127.0.0.1:{port}"
     seen = set()
     try:

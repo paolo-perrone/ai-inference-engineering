@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -370,6 +371,9 @@ def smoke(a):
         require(entry, "driver", (c or {}).get("driver"),
                 c and int(c["driver"].split(".")[0]) >= 580, "580 or newer, for CUDA 13")
         require(entry, "disk_free_gb", round(free), free >= 5, "5 GB for results")
+        for engine in ("vllm", "sglang"):
+            ninja = shutil.which("ninja", path=E.search_path(ads[engine]))
+            require(entry, f"ninja_{engine}", ninja, ninja, "a ninja the engine can start")
         for engine, mods in (("vllm", "vllm, transformers, fastokens, "
                               "arctic_inference.suffix_decoding, beneath"),
                              ("sglang", "sglang")):

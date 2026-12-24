@@ -557,7 +557,7 @@ class Streaming(unittest.TestCase):
 FAKE = '''\
 #!{python}
 import http.server, os, signal, subprocess, sys, time
-print("fake engine", flush=True)
+print("fake engine, path", os.environ["PATH"].split(os.pathsep)[0], flush=True)
 if {dies}:
     sys.exit("ValueError: simulated refusal")
 # A worker in its own session that ignores SIGTERM, the way an MPI worker outlives its server.
@@ -597,6 +597,10 @@ class Processes(unittest.TestCase):
             mine = E.family(pid)
             self.assertEqual(len(mine), 2)
         self.assertEqual(E._live(mine), [])
+
+    def test_the_engine_finds_the_tools_installed_beside_it(self):
+        with E.serving(self.engine(), E.Config("t"), mock.Mock()) as (_, log):
+            self.assertIn(f"path {self.bin}", log.read_text())
 
     def test_a_refused_start_is_data(self):
         with self.assertRaises(E.StartFailed) as e:
@@ -639,11 +643,13 @@ class SessionScript(unittest.TestCase):
             def tool(name, body):
                 (b / name).write_text(body)
                 (b / name).chmod(0o755)
+            tool("python3", f'#!/bin/bash\n[ "$1" = -m ] && exit 0\nexec "{sys.executable}" "$@"\n')
             tool("runpodctl", f'#!/bin/bash\necho "runpodctl $*" >> "{calls}"\n')
             tool("apt-get", "#!/bin/bash\n")
             if tar:
                 tool("tar", tar)
-            tool("fakepython", f'#!/bin/bash\necho "python $*" >> "{calls}"\n{python}\n')
+            tool("fakepython", f'#!/bin/bash\necho "python $* HF=$HF_HOME UV=$UV_CACHE_DIR" >> '
+                               f'"{calls}"\n{python}\n')
             tool("uv", f'#!/bin/bash\necho "uv $*" >> "{calls}"\nif [ "$1" = venv ]; then '
                        f'mkdir -p "${{@: -1}}/bin" && ln -s "{b}/fakepython" "${{@: -1}}/bin/python"; fi\n')
             # `timeout [-k N] LIMIT cmd...`, which macOS does not ship
@@ -660,6 +666,7 @@ class SessionScript(unittest.TestCase):
                 '''))
             limit = int(B.Budget().minutes * 60)
             env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "HOME": str(d),
+                   "HF_HOME": "/workspace/hf", "UV_CACHE_DIR": "/workspace/uv",   # the image's
                    "RUNPOD_POD_ID": "pod1", "SESSION_START": str(int(time.time()) - limit + left)}
             r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
                                text=True, timeout=60)
@@ -669,8 +676,9 @@ class SessionScript(unittest.TestCase):
     def test_finished(self):
         r, calls = self.go("exit 0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(calls.count("runpodctl pod stop pod1"), 1)
+        self.assertEqual(calls.count("runpodctl stop pod pod1"), 1)
         self.assertEqual(self.kept, ["ch08-results.tgz"])
+        self.assertNotIn("=/workspace", calls)            # no download lands on the small volume
         self.assertLess(calls.index("run.py prepare"), calls.index(" all"))
         for line in ("torch==2.9.1 torchvision tensorrt_llm==1.2.1", "--torch-backend=cu130",
                      "--extra-index-url https://pypi.nvidia.com", "-e "):
@@ -679,18 +687,18 @@ class SessionScript(unittest.TestCase):
     def test_smoke_fails(self):
         r, calls = self.go('case "$*" in *" all") exit 1;; esac')
         self.assertEqual(r.returncode, 1)
-        self.assertIn("runpodctl pod stop pod1", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
 
     def test_vllm_does_not_install(self):
         r, calls = self.go('case "$*" in *prepare*) exit 1;; esac')
         self.assertEqual(r.returncode, 1)
         self.assertNotIn(" all", calls)
-        self.assertIn("runpodctl pod stop pod1", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
 
     def test_something_hangs(self):
         r, calls = self.go('case "$*" in *" all") sleep 50;; esac', left=4)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
-        self.assertIn("runpodctl pod stop pod1", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
 
     def test_off_the_volume_nothing_starts(self):
         """A stopped pod erases every place but its volume, so nothing runs, or stops, there."""
@@ -704,12 +712,12 @@ class SessionScript(unittest.TestCase):
     def test_a_failed_archive_still_stops_the_pod(self):
         r, calls = self.go("exit 0", tar="#!/bin/bash\nexit 1\n")
         self.assertIn("the results are the files in", r.stdout)
-        self.assertIn("runpodctl pod stop pod1", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
 
     def test_no_time_left(self):
         r, calls = self.go("exit 0", left=-5)
         self.assertNotIn("uv", calls)
-        self.assertIn("runpodctl pod stop pod1", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
 
 
 if __name__ == "__main__":

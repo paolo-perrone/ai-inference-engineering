@@ -240,7 +240,7 @@ def simulated(card, folder, checkpoint=True):
              (run, "kernel_table", lambda *a, **k: {"top_kernels": []}),
              (run, "host_stages", host_stages), (run, "fp8_checkpoint", lambda a: card.sleep(
                  FP8_CHECKPOINT_S)),
-             (run.subprocess, "run", clean_import),
+             (run.subprocess, "run", clean_import), (run.shutil, "which", lambda *a, **k: "ninja"),
              (prompts, "vllm_source_root", lambda override=None: folder),
              (prompts, "corpus_ids", corpus_ids), (prompts, "Tokens", Tokens)]
     for cls in E.ADAPTERS.values():

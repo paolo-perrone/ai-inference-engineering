@@ -7,11 +7,13 @@
 # everything outside its volume, results included, so the script refuses to start anywhere
 # else, before it installs or measures anything.
 #
+# Create the pod with its stop time (stopAt) 15 minutes ahead, and move it to the session's
+# end only once /workspace/session.out says "the session ends in". A pod that waits for a
+# laptop bills until its stop time: on 2026-12-24 one idled for 8 hours that way, $5.80.
+#
 # It ends at 530 minutes or $6.10, whichever comes first (budget.py), counted from
 # SESSION_START, and it stops the pod however it ends: finished, failed, or out of time.
-# Set the pod's own stop time (stopAt) to the same moment when you create it: Runpod then
-# stops the pod even if this script never runs. A stopped pod still bills its volume disk,
-# so copy the results off and delete it.
+# A stopped pod still bills its volume disk, so copy the results off and delete it.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 HERE=$PWD
@@ -21,7 +23,10 @@ if [ -r /proc/1/environ ]; then
   while IFS= read -r -d '' kv; do case $kv in RUNPOD_*) export "${kv?}";; esac; done < /proc/1/environ
 fi
 export SESSION_START=${SESSION_START:-$(( $(date +%s) - $(ps -o etimes= -p 1 | tr -d ' ') ))}
-export HF_HOME=${HF_HOME:-$HOME/hf} PYTHONDONTWRITEBYTECODE=1
+# Runpod's images point every cache at the volume, which holds 10 GB of results and no models,
+# and turn on a download helper that these environments do not have.
+export HF_HOME=$HOME/hf UV_CACHE_DIR=$HOME/.cache/uv PIP_CACHE_DIR=$HOME/.cache/pip
+export HF_HUB_ENABLE_HF_TRANSFER=0 PYTHONDONTWRITEBYTECODE=1
 # The limit in seconds, or a refusal when the results would not survive the stop.
 LIMIT=$(python3 budget.py) || { echo "nothing was started, and the pod is still running"; exit 2; }
 # The environments and the models can be lost; the results, beside this script, cannot.
@@ -39,7 +44,8 @@ stop_machine() {
   sync
   echo "$(date -u +%FT%TZ) stopping the pod"
   [ -n "${RUNPOD_POD_ID:-}" ] || { echo "RUNPOD_POD_ID is not set: STOP THE MACHINE BY HAND"; return; }
-  runpodctl pod stop "$RUNPOD_POD_ID" || runpodctl stop pod "$RUNPOD_POD_ID" ||
+  # The command inside Runpod's image is the older one: "stop pod", not "pod stop".
+  runpodctl stop pod "$RUNPOD_POD_ID" || runpodctl pod stop "$RUNPOD_POD_ID" ||
     echo "the pod did not stop: STOP THE MACHINE BY HAND"
 }
 
@@ -63,7 +69,9 @@ fi
 # ---------------------------------------------------------------- installs, side by side
 # Each engine has its own environment, because their PyTorch pins differ. `uv venv` makes no
 # pip, so every install names its environment with -p.
-command -v uv >/dev/null || pip install -q uv || exit 1
+# The image ships an older uv, which can pick another SGLang; this is the version tested.
+[ -n "${2:-}" ] || python3 -m pip install -q uv==0.13.7 || exit 1
+hash -r
 install_vllm() {
   uv venv -q --python 3.12 "$V/vllm" &&
   uv pip install -q -p "$V/vllm" vllm==0.30.0 fastokens==0.3.7 --torch-backend=cu130 &&
