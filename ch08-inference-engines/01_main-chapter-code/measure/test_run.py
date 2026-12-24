@@ -623,7 +623,7 @@ class Processes(unittest.TestCase):
 class SessionScript(unittest.TestCase):
     """session.sh with stand-ins: does the pod stop however the steps end?"""
 
-    def go(self, python, left=600, place="volume", mounted=True, tar=None):
+    def go(self, python, left=600, place="volume", mounted=True, tar=None, uv=""):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             b, m = d / "bin", d / place / "01" / "measure"
@@ -650,7 +650,8 @@ class SessionScript(unittest.TestCase):
                 tool("tar", tar)
             tool("fakepython", f'#!/bin/bash\necho "python $* HF=$HF_HOME UV=$UV_CACHE_DIR" >> '
                                f'"{calls}"\n{python}\n')
-            tool("uv", f'#!/bin/bash\necho "uv $*" >> "{calls}"\nif [ "$1" = venv ]; then '
+            tool("uv", f'#!/bin/bash\necho "uv $* LOCK=$UV_LOCK_TIMEOUT" >> "{calls}"\n{uv}\n'
+                       f'if [ "$1" = venv ]; then '
                        f'mkdir -p "${{@: -1}}/bin" && ln -s "{b}/fakepython" "${{@: -1}}/bin/python"; fi\n')
             # `timeout [-k N] LIMIT cmd...`, which macOS does not ship
             tool("timeout", textwrap.dedent(f'''\
@@ -683,6 +684,26 @@ class SessionScript(unittest.TestCase):
         for line in ("torch==2.9.1 torchvision tensorrt_llm==1.2.1", "--torch-backend=cu130",
                      "--extra-index-url https://pypi.nvidia.com", "-e "):
             self.assertIn(line, calls)
+        installs = [c for c in calls.splitlines() if c.startswith("uv pip install")]
+        self.assertEqual(len(installs), 5)
+        for c in installs:                                # as long as an install's own 45 minutes
+            self.assertTrue(c.endswith("LOCK=2700"), c)
+
+    def test_sglang_fails_while_vllm_still_installs(self):
+        """The failure ends the session at once: on the L4 it was read 15 minutes late."""
+        t0 = time.time()
+        r, calls = self.go("exit 0", uv='case "$*" in *sglang==*) exit 2;; *" vllm=="*) sleep 45;; esac')
+        self.assertLess(time.time() - t0, 40)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("sglang did not install", r.stdout)
+        self.assertNotIn(" all", calls)
+        self.assertIn("runpodctl stop pod pod1", calls)
+
+    def test_without_tensorrt_llm_the_session_goes_on(self):
+        r, calls = self.go("exit 0", uv='case "$*" in *tensorrt_llm==*) exit 2;; esac')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("trtllm did not install", r.stdout)
+        self.assertIn(" all", calls)
 
     def test_smoke_fails(self):
         r, calls = self.go('case "$*" in *" all") exit 1;; esac')

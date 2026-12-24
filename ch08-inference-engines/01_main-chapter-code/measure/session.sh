@@ -27,6 +27,10 @@ export SESSION_START=${SESSION_START:-$(( $(date +%s) - $(ps -o etimes= -p 1 | t
 # and turn on a download helper that these environments do not have.
 export HF_HOME=$HOME/hf UV_CACHE_DIR=$HOME/.cache/uv PIP_CACHE_DIR=$HOME/.cache/pip
 export HF_HUB_ENABLE_HF_TRANSFER=0 PYTHONDONTWRITEBYTECODE=1
+# The 3 installs share one download folder, so one waits while another fetches a file both
+# need. uv gives up after 5 minutes, and on 2026-12-24 a slow host took longer: SGLang's
+# install failed. The wait is now as long as an install may take.
+export UV_LOCK_TIMEOUT=2700
 # The limit in seconds, or a refusal when the results would not survive the stop.
 LIMIT=$(python3 budget.py) || { echo "nothing was started, and the pod is still running"; exit 2; }
 # The environments and the models can be lost; the results, beside this script, cannot.
@@ -93,17 +97,23 @@ install_trtllm() {
     --torch-backend=cu130 --extra-index-url https://pypi.nvidia.com
 }
 case ${2:-} in vllm|sglang|trtllm) "install_$2"; exit;; esac
-install() { timeout 45m bash "$HERE/session.sh" steps "$1" > "$LOG/install-$1.log" 2>&1; }
-install vllm & P1=$!
-install sglang & P2=$!
-install trtllm & P3=$!
-installed() {
-  wait "$2" && { echo "$1 installed"; return; }
-  echo "$1 did not install:"; tail -5 "$LOG/install-$1.log"; return 1
-}
-installed vllm $P1 || exit 1
-installed sglang $P2 || exit 1
-installed trtllm $P3               # the chapter stands without its run; smoke records why
+install() { timeout 45m bash "$HERE/session.sh" steps "$1"; echo $? > "$V/$1.exit"; }
+WAITING="vllm sglang trtllm"
+for e in $WAITING; do rm -f "$V/$e.exit"; done
+for e in $WAITING; do install "$e" > "$LOG/install-$e.log" 2>&1 & done
+# Each install is read the moment it ends. Without vLLM or SGLang there is no session, so the
+# first of them to fail ends it, and the pod does not bill for the installs still running.
+while [ -n "$WAITING" ]; do
+  STILL=""
+  for e in $WAITING; do
+    if [ ! -s "$V/$e.exit" ]; then STILL="$STILL $e"; continue; fi
+    [ "$(cat "$V/$e.exit")" = 0 ] && { echo "$(date -u +%T) $e installed"; continue; }
+    echo "$(date -u +%T) $e did not install:"; tail -5 "$LOG/install-$e.log"
+    [ "$e" = trtllm ] || exit 1    # the chapter stands without its run; smoke records why
+  done
+  WAITING=$STILL
+  [ -z "$WAITING" ] || sleep 1
+done
 
 # ---------------------------------------------------------------- smoke first, then the rest
 RUN=("$V/vllm/bin/python" run.py --vllm-bin "$V/vllm/bin" --sglang-bin "$V/sglang/bin"
