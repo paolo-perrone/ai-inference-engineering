@@ -344,7 +344,8 @@ def require(entry, name, value, passed, want):
 def smoke(a):
     """What has to hold before a session is worth its rent, cheapest first. The host, vLLM
     and SGLang stop the session when they fail. TensorRT-LLM does not: the plan's surprise
-    1 keeps the chapter without its run, and the arms that need it are left out."""
+    1 keeps the chapter without its run, and the arms that need it are left out. A failed
+    host stops it at once; the engines are all tried first, so one start shows every fault."""
     turns, tok, root = turns_or_shape(a)
     ads = adapters(a)
     ids = turns[0]["ids"][:SMOKE_TOKENS]
@@ -390,7 +391,8 @@ def smoke(a):
             got.append(one["cached_tokens"])
             require(entry, "first", got[0], (got[0] or 0) == 0, "0 cached tokens")
             got.append(E.send(ad, url, c, ids=ids, max_tokens=SHORT)["cached_tokens"])
-            require(entry, "again", got[1], low <= (got[1] or 0) < SMOKE_TOKENS,
+            # vLLM's host tier gives back the last block too, so all 40,000 can be cached.
+            require(entry, "again", got[1], low <= (got[1] or 0) <= SMOKE_TOKENS,
                     f"{low:,} cached tokens or a few more")
             if ad.can_reset:
                 emptied = E.empty_cache(ad, url, external=external)
@@ -418,11 +420,16 @@ def smoke(a):
              ("vllm", lambda e: three_requests(e, ads["vllm"], tiered, 39_984, external=True)),
              ("sglang", lambda e: three_requests(e, ads["sglang"], sgl, SMOKE_TOKENS - 64)),
              ("trtllm", trtllm)]
+    failed = []
     for key, fn in steps:
         if key in ("sglang", "trtllm") and key not in a.engines:
             continue
         if not res.arm(key, fn)["ok"] and key != "trtllm":
-            raise SystemExit(f"smoke failed at {key}: stop the machine here")
+            failed.append(key)
+            if key == "host":
+                break
+    if failed:
+        raise SystemExit(f"smoke failed at {' and '.join(failed)}: stop the machine here")
 
 
 # ------------------------------------------------------------------ m01, the probe

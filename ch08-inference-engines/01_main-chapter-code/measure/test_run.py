@@ -284,6 +284,19 @@ class Failures(unittest.TestCase):
                          [5, 5, 5])
         self.assertIn("m01", a["trtllm"]["error"])
 
+    def test_smoke_takes_a_whole_prompt_from_the_host_tier(self):
+        """40,000 of 40,000 cached is a pass: vLLM's tier returns the last block as well."""
+        self.go(["smoke"])
+        self.assertEqual(self.arms("smoke")["vllm"]["cached_tokens"], [0, 40_000, 0])
+
+    def test_smoke_tries_every_engine_before_it_stops(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.go(["smoke"], refuse_reset="always", no_long=("sglang",))
+        self.assertIn("vllm and sglang", str(stop.exception))
+        self.assertEqual([k for k, v in self.arms("smoke").items() if v.get("error")],
+                         ["vllm", "sglang"])
+        self.assertTrue(self.arms("smoke")["trtllm"]["ok"])
+
     def test_smoke_leaves_out_tensorrt_and_stops_for_the_others(self):
         self.go(["smoke", "m01"], no_long=("trtllm",))
         self.assertIn("smoke", self.arms("m01")["trtllm"]["error"])
@@ -668,7 +681,7 @@ class SessionScript(unittest.TestCase):
             limit = int(B.Budget().minutes * 60)
             env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "HOME": str(d),
                    "HF_HOME": "/workspace/hf", "UV_CACHE_DIR": "/workspace/uv",   # the image's
-                   "RUNPOD_POD_ID": "pod1", "SESSION_START": str(int(time.time()) - limit + left)}
+                   "RUNPOD_POD_ID": "pod1", "PAUSE": "0", "SESSION_START": str(int(time.time()) - limit + left)}
             r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
                                text=True, timeout=60)
             self.kept = sorted(p.name for p in m.glob("*.tgz"))

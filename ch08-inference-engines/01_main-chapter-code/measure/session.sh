@@ -46,6 +46,9 @@ stop_machine() {
     echo "no archive could be written: the results are the files in $HERE/results"
   fi
   sync
+  # A stopped pod's files cannot be read until its card is free again, so whoever is copying
+  # the results gets one more minute for the last lines.
+  sleep "${PAUSE:-60}"
   echo "$(date -u +%FT%TZ) stopping the pod"
   [ -n "${RUNPOD_POD_ID:-}" ] || { echo "RUNPOD_POD_ID is not set: STOP THE MACHINE BY HAND"; return; }
   # The command inside Runpod's image is the older one: "stop pod", not "pod stop".

@@ -188,9 +188,12 @@ class Server:
         if self.c.offload_gib:
             hashes = self.chain._hashes(keyed)
             held = next((i for i, h in enumerate(hashes) if h not in self.tier), len(hashes))
-            hit = max(hit, min(held * 16, len(ids) - 1))
+            # The tier can give back the prompt's last block too, and vLLM then reports the whole
+            # prompt as cached, though it computes the last token again (seen on the L4).
+            whole = max(hit, min(held * 16, len(ids)))
+            hit = min(whole, len(ids) - 1)
             self.tier.update(hashes)
-            counted = counted if faults.get("tier_uncounted") else hit
+            counted = counted if faults.get("tier_uncounted") else whole
         wait = host_s + prefill_s(len(ids) - hit, hit)
         step = step_ms(len(ids))
         if self.c.engine in faults.get("short_answer", ()):
