@@ -193,6 +193,9 @@ class Vllm:
         cap = out.get("capacity") or {}
         fallback = re.search(r"Model Runner V2 does not yet support (.*?); using the V1 model "
                              r"runner instead", text)
+        # The token limit of one step has no line of its own at INFO. The engine's config line has
+        # it as the end of its last compile range (vllm/config/vllm.py, _set_compile_ranges).
+        chunk = _int(r"'compile_ranges_endpoints': \[(?:\d+, )*(\d+)\]", text)
         out.update({
             "pool_tokens": cap.get("kv_cache_size_tokens"),
             "attention_backend": (out.get("backend") or {}).get("backend"),
@@ -202,10 +205,14 @@ class Vllm:
             "runner": ("V2" if "Using V2 Model Runner" in text else
                        "V1" if fallback else "V1 (no V2 line)"),
             "runner_fallback_reason": fallback.group(1) if fallback else None,
-            "async_scheduling": _flag(r"async_scheduling=(True|False)", text),
-            "max_num_batched_tokens": _int(r"max_num_batched_tokens=(\d+)", text),
+            # vllm/config/vllm.py turns overlap on by default without a word, and warns when a
+            # feature turns it off. So a server that started and warned of nothing has it on.
+            "async_scheduling": None if not cap else not re.search(
+                r"Async scheduling (?:not supported with|will be disabled|is not compatible with|"
+                r"is disabled for)", text),
+            "max_num_batched_tokens": chunk,
             "chunked_prefill": _flag(r"enable_chunked_prefill=(True|False)", text),
-            "prefill_chunk": _int(r"max_num_batched_tokens=(\d+)", text),
+            "prefill_chunk": chunk,
             "max_model_len": cap.get("max_model_len"),
         })
         return out

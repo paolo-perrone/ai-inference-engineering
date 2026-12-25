@@ -10,12 +10,12 @@ placeholders to fill. Every field sits under `arms`.
 | m01 | SGLang starts, flashinfer, 4,096-token chunks | sglang.ok, .parsed.attention_backend, .parsed.prefill_chunk |
 | m01 | TensorRT-LLM: not predicted | trtllm.ok, .error, .not_installed |
 | m01 | each engine takes token ids, reports cached tokens, empties on reset | <engine>.takes_token_ids, .reports_cached_tokens, .reset_empties_cache |
-| m01 | the planted fact comes back at 131,072 | <engine>.planted_fact.recovered |
+| m01 | the planted fact comes back at 131,072 (choice 10) | <engine>.planted_fact.recovered |
 | m02 | tokenizer about 0.37 s, hashing 0.01 s, Rust tokenizer about 0.02 s | host_stages.tokenizer.<n>.seconds, .hashing, .rust_tokenizer |
 | m02 | the card 0.15 to 0.3 s for 50 new tokens, about 1.0 s for 875 | m02-default-8vcpu.conditions.<n>-ids-alone.prefill_s |
 | m02 | 4 against 8 vCPUs: no difference alone, gaps widen at 4 beside streams | m02-default-<v>vcpu.conditions.<n>-text-alone.ttft_s, .streams.p99_ms |
 | m02 | suffix decoding on: about 0.065 s more on the host | m02-ch05-suffix.conditions.50-ids-alone.ttft_s |
-| m03 | on: V1, no overlap, pool 195,632; off: V2, overlap, 206,704 | m03-suffix-<on/off>.parsed.runner, .async_scheduling, .pool_tokens |
+| m03 (choice 11) | on: V1, no overlap, pool 195,632; off: V2, overlap, 206,704 | m03-suffix-<on/off>.parsed.runner, .async_scheduling, .pool_tokens |
 | m03 | V1 forced: TPOT within 3 percent of V2 at a batch of 1 | m03-suffix-off-v1.batch1.tpot_ms against m03-suffix-off.batch1.tpot_ms |
 | m04 | vLLM cached 0, 128,048, 2,048, 80,512, 80,048, 80,288; 48.2 percent | vllm.summary.turns.<T>.cached_tokens, .hit_rate |
 | m04 | SGLang 0, 128,050, 2,048, 77,824, 79,872, 77,824; 47.5 percent | sglang.summary.turns.<T>.cached_tokens, .hit_rate |
@@ -55,3 +55,9 @@ placeholders to fill. Every field sits under `arms`.
    one of them. Cached files never count. The 16 GiB verdict leaves 2 GiB for the system.
 9. **TensorRT-LLM's FP8 checkpoint is calibrated on its own package's source,** since vLLM's
    source is not installed in its environment.
+10. **m01's long prompt is 131,032 tokens,** and its 32-token answer ends 8 short of 131,072.
+   SGLang 0.5.20 keeps 2 tokens of the context and cuts an answer that does not fit, without an
+   error. The smoke run sends SGLang the same prompt first.
+11. **vLLM's overlap and its step's token limit are read from other lines.** At INFO vLLM 0.30.0
+   prints neither. Overlap is on unless it warns "Async scheduling not supported with", and the
+   limit is the end of the last compile range in the engine's config line, 2,048 on the L4.

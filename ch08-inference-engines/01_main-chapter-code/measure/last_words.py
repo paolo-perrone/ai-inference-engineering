@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""What a failed session says before its pod stops, kept where the stop cannot reach it.
+"""What a session says before its pod stops, kept where the stop cannot reach it.
 
-  python3 last_words.py         print why the session failed, and write it into the pod's name
+  python3 last_words.py <the session's exit code>
+
+On every ending it moves the pod's stop time to 10 minutes from now. When the session failed, or
+finished with arms that failed, it also prints why and writes it into the pod's name.
 
 A stopped pod's files cannot be read until a card is free again, and Runpod keeps no container
 log after a stop. On 2026-12-24 the tab that copied the results closed 2 minutes before the
 fourth start failed, and the line that said why stayed on the pod. So the pod sends it, and
 waits for nobody: a stopped pod still has a name, and any later look at the account shows it.
 
-The pod's own key makes both calls, to Runpod only. The first moves the pod's stop time to 10
-minutes from now, so the pod stops even if everything after this line breaks. Runpod's
-documentation says that call never restarts a pod, and does not list the name among the edits
-that do. Without the first call's yes, the second is not made.
+The pod's own key makes both calls, to Runpod only. The stop time comes first, so the pod stops
+even if everything after it breaks. Runpod's documentation says that call never restarts a pod.
+It does not say so of the name, and one of its pages says that editing a running pod resets it.
+So session.sh prints "stopping the pod" before it runs this: the pod's start command then starts
+nothing again, and the stop time ends the pod. Without the first call's yes, the second is not made.
 """
 import datetime
 import json
@@ -28,6 +32,7 @@ STOP_IN_MIN = 10            # past the wait for a last copy and every try of sto
 TAIL = 25                   # lines of the failed step's log
 LENGTHS = (1_500, 500, 180, 60)     # Runpod gives no limit for a name: the longest it takes
 MARK = " FAILED: "
+MARK_FINISHED = " FINISHED, FAILED: "         # the session ran to its end, without these arms
 
 
 def lines_of(path, n=TAIL):
@@ -85,8 +90,8 @@ def patch(body):
         return None, {}
 
 
-def send(short):
-    """Whether the pod's name now says why the session failed."""
+def stop_soon():
+    """Whether Runpod took a stop time 10 minutes from now, which ends the pod if nothing else does."""
     if not (os.environ.get("RUNPOD_POD_ID") and os.environ.get("RUNPOD_API_KEY")):
         print("not sent: this is no pod, or its key is missing")
         return False
@@ -95,11 +100,17 @@ def send(short):
     if status != 200:
         print(f"not sent: Runpod answered {status} to the new stop time")
         return False
+    print(f"the pod's stop time is now {STOP_IN_MIN} minutes away")
+    return True
+
+
+def send(short, mark):
+    """Whether the pod's name now says what failed."""
     _, pod = patch(None)
-    name = str(pod.get("name") or "aie-ch08").split(MARK)[0]
+    name = re.split(f"{MARK_FINISHED}|{MARK}", str(pod.get("name") or "aie-ch08"))[0]
     plain = re.sub(r"[^\x20-\x7e]", "?", short)
     for n in LENGTHS:
-        status, _ = patch({"name": name + MARK + plain[:n]})
+        status, _ = patch({"name": name + mark + plain[:n]})
         if status == 200:
             print(f"the pod's name now says why, in {min(n, len(plain))} characters")
             return True
@@ -109,14 +120,18 @@ def send(short):
     return False
 
 
-def main(results=HERE / "results"):
+def main(code=1, results=HERE / "results"):
+    set_ = stop_soon()
+    if code == 0 and not failures(results):
+        print("the session finished and nothing in it failed")
+        return 0 if set_ else 1
     short, long = report(results)
     key = os.environ.get("RUNPOD_API_KEY")
     if key:
         short, long = short.replace(key, "<the key>"), long.replace(key, "<the key>")
-    print(f"why the session failed:\n{long}", flush=True)
-    return 0 if send(short) else 1
+    print(f"{'what' if code == 0 else 'why the session'} failed:\n{long}", flush=True)
+    return 0 if set_ and send(short, MARK_FINISHED if code == 0 else MARK) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(int(sys.argv[1]) if sys.argv[1:] else 1))

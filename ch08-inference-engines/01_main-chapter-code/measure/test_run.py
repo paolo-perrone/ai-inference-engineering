@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Tests for chapter 8's measurement code. No GPU, no engine, no network.
 
-  python3 test_run.py                 all of them, about a minute
+  python3 test_run.py                 all of them, about 2 and a half minutes
   python3 test_run.py Failures        one group
 
 Log lines are each engine's own format strings, read at the pinned version, filled with
 obviously synthetic values: they test the parsing, never a result. `Failures` runs run.py's
 subcommands against simulate.py's card and breaks things on purpose. `Processes` starts and
-stops real ones, and `SessionScript` runs session.sh with stand-ins for uv, apt and Runpod.
+stops real ones, `SessionScript` runs session.sh with stand-ins for uv, apt and Runpod, and
+`Rented` runs boot.sh and first_run.sh against the same stand-in for Runpod.
 """
+import calendar
 import contextlib
 import http.server
 import io
 import json
 import os
 import pathlib
+import re
+import signal
 import stat
 import subprocess
 import sys
@@ -35,6 +39,7 @@ import radix  # noqa: E402
 import run  # noqa: E402
 import session as S  # noqa: E402
 import simulate as Z  # noqa: E402
+import stop_pod  # noqa: E402
 import prompts  # noqa: E402
 
 
@@ -112,6 +117,17 @@ class Parsers(unittest.TestCase):
         p = v.parse(line + warn)
         self.assertEqual(p["runner"], "V1")
         self.assertEqual(p["runner_fallback_reason"], "speculative method 'suffix'")
+
+    def test_vllm_overlap_and_chunk_from_the_lines_it_prints(self):
+        """No line says either at INFO: the start of 2026-12-24 printed neither."""
+        cap = "GPU KV cache size: 4,242 tokens, Maximum concurrency for 9 tokens per request: 1.2x\n"
+        config = "Initializing a V1 LLM engine with config: {'compile_ranges_endpoints': [77, 4242]}\n"
+        off = ("WARNING Async scheduling not supported with suffix-based speculative decoding and "
+               "will be disabled.\n")
+        for text, want in ((config + cap, (True, 4242)), (config + off + cap, (False, 4242)),
+                           ("it never started", (None, None))):
+            p = E.Vllm().parse(text)
+            self.assertEqual((p["async_scheduling"], p["prefill_chunk"]), want, text)
 
     def test_sglang_scheduler_line(self):
         text = ("[2026-12-23 10:00:00] max_total_num_tokens=4242, chunked_prefill_size=1234, "
@@ -261,6 +277,19 @@ class Clock(unittest.TestCase):
         with mock.patch.dict(os.environ, RUNPOD_POD_ID=""):
             self.assertIsNone(B.lost_when_stopped("/root/book/measure"))
 
+    def test_the_free_space_on_a_pod_is_its_volumes(self):
+        """The volume shows the whole host's disk: 142,089 GB free for 10 GB on 2026-12-24."""
+        host = mock.Mock(f_bavail=142_089 * 10**6, f_frsize=1_000)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(B, "VOLUME", d), \
+                mock.patch.object(B.os, "statvfs", lambda f: host):
+            pathlib.Path(d, "log").write_bytes(b"x" * 10**6)
+            with mock.patch.dict(os.environ, RUNPOD_POD_ID="pod1"):
+                self.assertAlmostEqual(B.free_gb(d), 9.999, delta=0.0005)
+                with mock.patch.object(B, "VOLUME_GB", 0.0005):
+                    self.assertLess(B.free_gb(d), 0)            # a full volume can fail the check
+            with mock.patch.dict(os.environ, RUNPOD_POD_ID=""):
+                self.assertAlmostEqual(B.free_gb(d), 142_089)
+
     def test_stops_before_work_it_cannot_finish(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(B, "wall", lambda: 0.0), \
                 mock.patch.dict(os.environ, SESSION_START="0"):
@@ -296,6 +325,10 @@ class Failures(unittest.TestCase):
         got = Z.minutes_by_id(Z.Card(), self.dir)
         for name, m in got.items():
             self.assertAlmostEqual(m, run.MINUTES[name], delta=0.6, msg=name)
+        for name in ("smoke", "m01"):           # the longest request, answered in full
+            a = self.arms(name)["sglang"]
+            self.assertEqual((a["ok"], a["planted_fact"]["prompt_tokens"]), (True, 131_032), name)
+        self.assertTrue(self.arms("m04")["sglang"]["ok"])
         s = self.arms("m04")["vllm"]["summary"]
         self.assertEqual([s["turns"][t]["cached_tokens"]["median"] for t in s["turns"]],
                          run.EXPECTED_VLLM)
@@ -312,6 +345,37 @@ class Failures(unittest.TestCase):
         self.assertIn("32,768", a["trtllm"]["error"])
         self.assertEqual(a["trtllm"]["parsed"]["pool_tokens"], 210_016)   # what it did find
         self.assertFalse(self.ok("m01"))
+
+    def test_sglang_cuts_an_answer_that_does_not_fit_and_smoke_finds_out(self):
+        """With a long prompt that fills the context, SGLang writes 30 tokens of 32. Then m01
+        would lose its arm, m04 would leave it out, and the session would still end with 0."""
+        with mock.patch.object(run, "LONG_SPARE", 0):
+            with self.assertRaises(SystemExit) as stop:
+                self.go(["all"])
+            self.assertIn("smoke failed at sglang", str(stop.exception))
+            self.assertIn("asked for 32 tokens, the engine wrote 30",
+                          self.arms("smoke")["sglang"]["error"])
+            self.assertFalse((self.dir / "m01.json").exists())
+        for spare, ok in ((1, False), (2, True)):                   # 2 tokens is its real limit
+            with self.subTest(spare), mock.patch.object(run, "LONG_SPARE", spare):
+                (self.dir / "m01.json").unlink(missing_ok=True)
+                (self.dir / "smoke.json").unlink(missing_ok=True)
+                self.go(["m01"])
+                self.assertEqual({k: v["ok"] for k, v in self.arms("m01").items()},
+                                 {"vllm": True, "sglang": ok, "trtllm": True})
+
+    def test_the_smoke_run_asks_for_room_on_the_volume_and_not_on_this_computer(self):
+        card = Z.Card()
+        with Z.simulated(card, self.dir), mock.patch.object(B, "free_gb", lambda f: 4.9), \
+                self.assertRaises(SystemExit) as stop:
+            quiet(run.main, ["smoke"])
+        self.assertIn("host", str(stop.exception))
+        self.assertIn("disk_free_gb", self.arms("smoke")["host"]["error"])
+        nothing = mock.Mock(f_bavail=0, f_frsize=1)                 # a computer with a full disk
+        (self.dir / "smoke.json").unlink()
+        with mock.patch.object(B.os, "statvfs", lambda f: nothing):
+            self.go(["smoke"])
+        self.assertTrue(self.ok("smoke"))
 
     def test_a_missing_engine_is_recorded_as_not_installed(self):
         self.go(["m01", "m04"], missing=("trtllm",))
@@ -698,11 +762,14 @@ class Processes(unittest.TestCase):
 
 
 class Runpod(http.server.ThreadingHTTPServer):
-    """Runpod's API as the scripts use it. `refuse` names the calls it answers with 403."""
+    """Runpod's API as the scripts use it. `refuse` names the calls it answers with 403, and
+    `says` is (GraphQL's status, v2's status) for a key it knows and does not let through."""
 
-    def __init__(self, refuse=(), longest=191):
-        self.calls, self.refuse, self.longest = [], refuse, longest
-        self.pod = {"id": "pod1", "name": "aie-ch08-l4-e"}
+    def __init__(self, refuse=(), longest=191, says=None, on_name=None, stops_=True):
+        self.calls, self.refuse, self.longest, self.says = [], refuse, longest, says
+        self.on_name, self.stops_ = on_name, stops_             # what a new name does; a pod that stops
+        self.pod = {"id": "pod1", "name": "aie-ch08-l4-e", "status": "RUNNING",
+                    "ssh": {"direct": {"host": "1.2.3.4", "port": 2222}}}
         super().__init__(("127.0.0.1", 0), self.Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server_port}"
@@ -716,20 +783,32 @@ class Runpod(http.server.ThreadingHTTPServer):
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             body = json.loads(raw) if raw else {}
             what = ("stop" if "podStop" in str(body) or body.get("action") == "stop" else
-                    next(iter(body), "read") if self.command == "PATCH" else "read")
+                    "delete" if self.command == "DELETE" else body.get("action") or (
+                        "create" if self.path == "/v2/pods" else
+                        next(iter(body), "read") if self.command == "PATCH" else "read"))
             code = (401 if self.headers["Authorization"] != "Bearer k3y" else
                     403 if what in s.refuse else 200)
+            if s.says:
+                code = s.says[self.path != "/graphql"]
             if what == "name" and len(body["name"]) > s.longest:
                 code = 422
-            if code == 200 and what in ("name", "stopAt"):
-                s.pod.update(body)
+            if code == 200 and not s.says:
+                if what in ("name", "stopAt", "start", "create"):
+                    s.pod.update({k: v for k, v in body.items() if k != "action"})
+                if what == "name" and s.on_name:
+                    s.on_name()
+                if what in ("start", "create"):
+                    s.pod["status"] = "RUNNING"
+                if what == "stop" and s.stops_:
+                    s.pod["status"] = "EXITED"
             s.calls.append((what, code))
-            out = ({"data": {"podStop": {"id": "pod1", "desiredStatus": "EXITED"},
+            out = {"errors": [{"message": "Unauthorized"}], "data": None} if s.says or code != 200 else (
+                {"data": {"podStop": {"id": "pod1", "desiredStatus": "EXITED"},
                              "pod": s.pod}} if self.path == "/graphql" else s.pod)
             self.send_response(code)
             self.end_headers()
             self.wfile.write(json.dumps(out).encode())
-        do_GET = do_POST = do_PATCH = answer
+        do_GET = do_POST = do_PATCH = do_DELETE = answer
 
     def stops(self):
         return self.calls.count(("stop", 200))
@@ -747,13 +826,13 @@ class LastWords(unittest.TestCase):
         self.dir = pathlib.Path(d.name)
         (self.dir / "logs").mkdir()
 
-    def say(self, key="k3y", **kw):
+    def say(self, key="k3y", code=1, **kw):
         api = Runpod(**kw)
         self.addCleanup(api.server_close)
         self.addCleanup(api.shutdown)
         env = {"RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": key}
         with mock.patch.dict(os.environ, env), mock.patch.object(L, "API", api.url):
-            code, out = quiet(L.main, self.dir)
+            code, out = quiet(L.main, code, self.dir)
         return code, out, api
 
     def smoke(self):
@@ -786,7 +865,7 @@ class LastWords(unittest.TestCase):
         self.assertLessEqual(len(api.pod["name"]), 191)
         with mock.patch.dict(os.environ, {"RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": "k3y"}), \
                 mock.patch.object(L, "API", api.url):
-            quiet(L.main, self.dir)
+            quiet(L.main, 1, self.dir)
         self.assertEqual(api.pod["name"].count("FAILED"), 1)
 
     def test_no_name_without_a_stop_time_first(self):
@@ -795,6 +874,28 @@ class LastWords(unittest.TestCase):
         self.assertEqual((code, api.calls), (1, [("stopAt", 403)]))
         self.assertIn("not sent", out)
         self.assertIn(OOM, out)
+
+    def test_a_finished_session_moves_the_stop_time_and_keeps_its_name(self):
+        (self.dir / "smoke.json").write_text('{"arms": {"vllm": {"ok": true}}}')
+        code, out, api = self.say(code=0)
+        self.assertEqual((code, api.calls), (0, [("stopAt", 200)]), out)
+        self.assertEqual(api.pod["name"], "aie-ch08-l4-e")
+        ahead = calendar.timegm(time.strptime(api.pod["stopAt"], "%Y-%m-%dT%H:%M:%SZ")) - time.time()
+        self.assertAlmostEqual(ahead, 600, delta=30)
+
+    def test_a_session_that_finished_with_failed_arms_says_which(self):
+        """run.py ends with 0 when an arm of m01 failed, and nothing said so."""
+        (self.dir / "m01.json").write_text(json.dumps({"arms": {"vllm": {"ok": True}, "sglang": {
+            "ok": False, "error": "BadReply: asked for 32 tokens, the engine wrote 30"}}}))
+        code, out, api = self.say(code=0)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.pod["name"], "aie-ch08-l4-e FINISHED, FAILED: m01 sglang: BadReply: "
+                                          "asked for 32 tokens, the engine wrote 30")
+        with mock.patch.dict(os.environ, {"RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": "k3y"}), \
+                mock.patch.object(L, "API", api.url):
+            quiet(L.main, 1, self.dir)                              # said again, it replaces the first
+        self.assertTrue(api.pod["name"].startswith("aie-ch08-l4-e FAILED: m01"), api.pod["name"])
+        self.assertNotIn("FINISHED", api.pod["name"])
 
     def test_a_failure_before_any_result(self):
         """An install that failed wrote no result, and an arm cut short wrote no error."""
@@ -808,8 +909,10 @@ class SessionScript(unittest.TestCase):
     """session.sh with stand-ins: does the pod stop however the steps end?"""
 
     def go(self, python, left=600, place="volume", mounted=True, tar=None, uv="", refuse=(),
-           ctl=True, key="k3y"):
-        self.api = Runpod(refuse)
+           ctl=True, key="k3y", says=None, asked=1):
+        """The pod is gone, and the script with it, after `asked` stops, taken or refused. Until
+        then the script asks again. The exit code is then the one it printed."""
+        self.api = Runpod(refuse, says=says)
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
         with tempfile.TemporaryDirectory() as d:
@@ -860,11 +963,33 @@ class SessionScript(unittest.TestCase):
             env = {**os.environ, "PATH": f"{b}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(d),
                    "HF_HOME": "/workspace/hf", "UV_CACHE_DIR": "/workspace/uv",   # the image's
                    "RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": key, "STOP_API": self.api.url,
-                   "STOP_WAIT_S": "0", "PAUSE": "0",
+                   "STOP_WAIT_S": "0", "PAUSE": "0", "STOP_AGAIN_S": "0.3" if asked > 1 else "5",
                    "SESSION_START": str(int(time.time()) - limit + left)}
-            r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
-                               text=True, timeout=60)
+            out, err = d / "session.out", d / "session.err"
+            self.said_at_the_name = None
+
+            def on_name():
+                self.said_at_the_name = out.read_text()
+            self.api.on_name = on_name
+            with open(out, "w") as o, open(err, "w") as e:
+                p = subprocess.Popen(["bash", str(m / "session.sh")], env=env, stdout=o, stderr=e,
+                                     start_new_session=True)
+                end = time.time() + 60
+                while p.poll() is None and time.time() < end:
+                    said = calls.read_text() if calls.exists() else ""
+                    tried = sum(what == "stop" for what, _ in self.api.calls)
+                    if self.api.stops() >= asked or "runpodctl stop" in said or (
+                            not ctl and tried - self.api.stops() >= asked):
+                        time.sleep(0.2)
+                        break
+                    time.sleep(0.05)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)        # the pod's end, and only this script's
+                p.wait()
             self.kept = sorted(p.name for p in m.glob("*.tgz"))
+            r = subprocess.CompletedProcess([], p.returncode, out.read_text(), err.read_text())
+            ended = re.search(r"the session ended with exit code (\d+)", r.stdout)
+            r.returncode = int(ended.group(1)) if ended else r.returncode
             return r, calls.read_text() if calls.exists() else ""
 
     def test_finished(self):
@@ -872,6 +997,13 @@ class SessionScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.api.stops(), calls.count("runpodctl")), (1, 0))
         self.assertEqual(self.api.pod["name"], "aie-ch08-l4-e")     # only a failure changes it
+        done = [c for c, code in self.api.calls if code == 200]
+        self.assertLess(done.index("stopAt"), done.index("stop"))   # the way out, on every ending
+        move = re.search(r"vLLM and SGLang are installed\. Move the pod's stop time to (\S+)", r.stdout)
+        ends = calendar.timegm(time.strptime(move.group(1), "%Y-%m-%dT%H:%M:%SZ"))
+        self.assertAlmostEqual(ends - time.time(), 600, delta=30)
+        self.assertGreater(move.start(), r.stdout.index("sglang installed"))
+        self.assertGreater(move.start(), r.stdout.index("vllm installed"))
         self.assertEqual(self.kept, ["ch08-results.tgz"])
         self.assertNotIn("=/workspace", calls)            # no download lands on the small volume
         self.assertLess(calls.index("run.py prepare"), calls.index(" all"))
@@ -890,6 +1022,7 @@ class SessionScript(unittest.TestCase):
         self.assertLess(time.time() - t0, 40)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("sglang did not install", r.stdout)
+        self.assertNotIn("Move the pod's stop time", r.stdout)
         self.assertNotIn(" all", calls)
         self.assertEqual(self.api.stops(), 1)
 
@@ -897,7 +1030,12 @@ class SessionScript(unittest.TestCase):
         r, calls = self.go("exit 0", uv='case "$*" in *tensorrt_llm==*) exit 2;; esac')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("trtllm did not install", r.stdout)
+        self.assertEqual(r.stdout.count("Move the pod's stop time"), 1)
         self.assertIn(" all", calls)
+
+    def test_a_slow_tensorrt_llm_does_not_hold_the_stop_time_back(self):
+        r, _ = self.go("exit 0", uv='case "$*" in *tensorrt_llm==*) sleep 3;; esac')
+        self.assertLess(r.stdout.index("Move the pod's stop time"), r.stdout.index("trtllm installed"))
 
     def test_smoke_fails(self):
         """The reason is off the pod before the stop, with nobody copying."""
@@ -908,6 +1046,15 @@ class SessionScript(unittest.TestCase):
         self.assertIn("FAILED: smoke sglang: out of memory", self.api.pod["name"])
         done = [c for c, code in self.api.calls if code == 200]
         self.assertLess(done.index("name"), done.index("stop"))
+        self.assertEqual(self.api.stops(), 1)
+        # a new name may reset the pod, and boot.sh starts nothing once this line is there
+        self.assertIn("stopping the pod", self.said_at_the_name)
+
+    def test_a_finished_session_with_a_failed_arm_leaves_its_reason(self):
+        r, _ = self.go('case "$*" in *" all") mkdir -p results; echo \'{"arms": {"sglang": '
+                       '{"ok": false, "error": "wrote 30"}}}\' > results/m01.json;; esac')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.api.pod["name"], "aie-ch08-l4-e FINISHED, FAILED: m01 sglang: wrote 30")
         self.assertEqual(self.api.stops(), 1)
 
     def test_a_reason_that_cannot_be_sent_still_stops_the_pod(self):
@@ -921,11 +1068,26 @@ class SessionScript(unittest.TestCase):
         _, calls = self.go("exit 0", refuse=("stop",))      # the API says no: the second way
         self.assertIn("runpodctl stop pod pod1", calls)
 
+    def test_it_asks_until_the_pod_is_gone(self):
+        r, _ = self.go("exit 0", ctl=False, asked=3)                # a yes is not a stopped pod
+        self.assertEqual(self.api.stops(), 3)
+        self.assertEqual(r.stdout.count("the pod is still here: asking again"), 2, r.stdout)
+        r, _ = self.go("exit 0", ctl=False, refuse=("stop",), asked=15)     # past the first 6 tries
+        self.assertIn("STOP THE MACHINE BY HAND", r.stdout)
+        self.assertIn("try 1 of 1", r.stdout)
+        self.assertIn('sleep "${STOP_AGAIN_S:-60}"', (HERE / "session.sh").read_text())
+
     def test_a_pod_that_cannot_stop_itself_installs_nothing(self):
-        r, calls = self.go("exit 0", key="wrong", ctl=False)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("cannot stop itself", r.stdout)
-        self.assertNotIn("uv", calls)
+        """Runpod says "Unauthorized" with a 200, and the look took that for a yes. runpodctl
+        is no way round it: it holds the same key."""
+        for kw in ({"key": "wrong", "ctl": False}, {"key": "wrong"}, {"says": (200, 401)},
+                   {"says": (200, 403)}, {"says": (401, 403)}, {"says": (500, 500)}):
+            with self.subTest(kw):
+                r, calls = self.go("exit 0", **kw)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("cannot stop itself", r.stdout)
+                self.assertNotIn("uv", calls)
+                self.assertNotIn("Move the pod's stop time", r.stdout)
 
     def test_vllm_does_not_install(self):
         r, calls = self.go('case "$*" in *prepare*) exit 1;; esac')
@@ -956,6 +1118,205 @@ class SessionScript(unittest.TestCase):
         r, calls = self.go("exit 0", left=-5)
         self.assertNotIn("uv", calls)
         self.assertEqual(self.api.stops(), 1)
+
+
+class StopPod(unittest.TestCase):
+    """stop_pod.py, chapter 11's file, on its own."""
+
+    def ask(self, *argv, **kw):
+        api = Runpod(**kw)
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        r = subprocess.run([sys.executable, str(HERE / "stop_pod.py"), *argv], text=True,
+                           capture_output=True, env={**os.environ, "STOP_API": api.url,
+                                                     "STOP_WAIT_S": "0", "RUNPOD_POD_ID": "pod1",
+                                                     "RUNPOD_API_KEY": "k3y"})
+        self.assertNotIn("k3y", r.stdout + r.stderr)
+        return r, api
+
+    def test_only_an_answer_with_the_pods_id_is_a_yes(self):
+        r, api = self.ask("--check")
+        self.assertEqual((r.returncode, api.stops()), (0, 0), r.stdout)
+        for says in ((200, 401), (200, 403), (401, 403), (200, 200), (500, 500)):
+            with self.subTest(says):
+                r, _ = self.ask("--check", says=says)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"/graphql {says[0]}: ", r.stdout)            # both raw answers
+                self.assertIn(f"/v2/pods/pod1 {says[1]}: ", r.stdout)
+                self.assertEqual(self.ask(says=says)[0].returncode, 1)      # nor a stop
+
+    def test_once_is_one_try(self):
+        self.assertEqual(self.ask("--once")[1].calls, [("stop", 200)])
+        r, _ = self.ask("--once", refuse=("stop",))
+        self.assertEqual((r.returncode, r.stdout.count("try ")), (1, 1))
+        self.assertEqual(self.ask(refuse=("stop",))[0].stdout.count("try "), stop_pod.TRIES)
+
+
+class Rented(unittest.TestCase):
+    """boot.sh and first_run.sh, whole, with stand-ins for Runpod, git, tmux, ssh and scp."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = pathlib.Path(d.name).resolve()
+        (self.dir / "bin").mkdir()
+
+    def tool(self, name, body):
+        (self.dir / "bin" / name).write_text(f"#!/bin/bash\n{body}\n")
+        (self.dir / "bin" / name).chmod(0o755)
+
+    def api(self, **kw):
+        api = Runpod(**kw)
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        return api
+
+    def calls(self):
+        path = self.dir / "calls"
+        return path.read_text() if path.exists() else ""
+
+    def boot(self, got="a" * 40, want="a" * 40, clone=0, ended=False, asked=1, used=None):
+        """boot.sh as Runpod runs it: its text, after `bash -c`."""
+        api = self.api()
+        volume = self.dir / f"volume{len(list(self.dir.glob('volume*')))}"
+        volume.mkdir()
+        if ended:
+            (volume / "session.out").write_text("2026-12-24T18:29:00Z stopping the pod\n")
+        self.tool("git", f'if [ "$1" = clone ]; then [ {clone} = 0 ] && mkdir -p "${{@: -1}}/.git"; exit {clone}; fi\n'
+                         f'[ -d "$2/.git" ] && echo {got}')
+        self.tool("tmux", f'echo "tmux $*" >> "{self.dir}/calls"')
+        self.tool("sleep", '[ "$1" = 5 ] || exec /bin/sleep "$1"')
+        env = {**os.environ, "PATH": f"{self.dir}/bin:{os.environ['PATH']}", "VOL": str(volume),
+               "START": "/bin/sleep 20", "STOP_API": api.url, "STOP_AGAIN_S": "0.2",
+               "RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": "k3y"}
+        env.update({k: v for k, v in (("CH08_COMMIT", want), ("CH08_USED_S", used)) if v is not None})
+        p = subprocess.Popen(["bash", "-c", (HERE / "boot.sh").read_text()], env=env,
+                             start_new_session=True)
+        out, end = volume / "boot.out", time.time() + 20
+        done = r"session started|already ended"
+        while time.time() < end and api.stops() < asked and not (
+                out.exists() and re.search(done, out.read_text())):
+            time.sleep(0.05)
+        self.assertIsNone(p.poll())                         # the image's own start still runs
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        said, called = out.read_text(), self.calls()
+        (self.dir / "calls").unlink(missing_ok=True)
+        self.assertNotIn("k3y", said)
+        t0 = volume / "t0"
+        self.used = time.time() - int(t0.read_text()) if t0.exists() else None
+        return api, said, called
+
+    def test_the_expected_commit_starts_the_session(self):
+        api, said, calls = self.boot(used="2150")
+        self.assertIn("tmux new -d -s ch08", calls, said)
+        self.assertIn("bash session.sh", calls)
+        self.assertEqual(api.stops(), 0)
+        self.assertAlmostEqual(self.used, 2_150 + 60, delta=10)     # what earlier pods spent counts
+        self.boot()
+        self.assertAlmostEqual(self.used, 60, delta=10)
+
+    def test_any_other_commit_stops_the_pod(self):
+        """On 2026-12-25 GitHub still held the code of the fourth start."""
+        for kw in ({"got": "b" * 40}, {"want": None}, {"want": "a" * 7}, {"clone": 1}):
+            with self.subTest(kw):
+                api, said, calls = self.boot(asked=3, **kw)         # until the pod is gone
+                self.assertGreaterEqual(api.stops(), 3, said)
+                self.assertNotIn("session.sh", calls)
+                self.assertIn("not the code the session needs", said)
+
+    def test_a_reset_after_the_end_starts_nothing(self):
+        api, said, calls = self.boot(ended=True)
+        self.assertEqual((api.stops(), calls), (0, ""), said)
+
+    def first_run(self, mode, log=OOM, reset=False, **kw):
+        """The computer that rents and the pod are both this folder; `pod/` is the pod's disk."""
+        pod = self.dir / "pod"
+        measure = pod / ("workspace/aie/ch08-inference-engines/01_main-chapter-code/measure"
+                         if mode == "card" else "root/ch08")
+        (measure / "results/logs").mkdir(parents=True, exist_ok=True)
+        if mode == "card":
+            (measure / "results/logs/smoke-sglang.log").write_text(f"starting\n{log}\n")
+            (measure / "results/smoke.json").write_text('{"arms": {"sglang": {"ok": false}}}')
+        stat_ = pod / "stat"
+        stat_.write_text(" ".join(map(str, range(1, 40))))
+
+        def on_name():
+            if reset:
+                stat_.write_text(" ".join(map(str, range(101, 140))))
+        api = self.api(on_name=on_name, **kw)
+        api.pod.update(name="aie-ch08-l4-d", status="EXITED")
+        (pod / "environ").write_text(f"RUNPOD_POD_ID=pod1\0RUNPOD_API_KEY=k3y\0OTHER=x\0")
+        local = (f's=${{s//\\/proc\\/1\\//{pod}/}}; s=${{s//\\/workspace\\//{pod}/workspace/}}; '
+                 f's=${{s//\\/root\\//{pod}/root/}}')
+        self.tool("ssh", f's="${{@: -1}}"; echo "ssh $s" >> "{self.dir}/calls"\n{local}\n'
+                         f'exec env -u RUNPOD_API_KEY STOP_API={api.url} STOP_WAIT_S=0 bash -c "$s"')
+        self.tool("scp", f'echo "scp $*" >> "{self.dir}/calls"\na=()\nwhile [ $# -gt 0 ]; do case $1 in '
+                         f'-i|-o|-P) shift 2;; *) s=${{1#root@1.2.3.4:}}; {local}; a+=("$s"); shift;; esac; done\n'
+                         f'exec cp "${{a[@]}}"')
+        self.tool("curl", f'exec /usr/bin/curl "${{@/https:\\/\\/api.runpod.io/{api.url}}}"')
+        self.tool("sleep", ":")
+        (self.dir / "key").write_text("private")
+        (self.dir / "key.pub").write_text("ssh-ed25519 AAAA test\n")
+        r = subprocess.run(["bash", str(HERE / "first_run.sh"), mode], text=True, timeout=60,
+                           capture_output=True,
+                           env={**os.environ, "PATH": f"{self.dir}/bin:{os.environ['PATH']}",
+                                "RUNPOD_API_KEY": "k3y", "SSH_KEY": str(self.dir / "key"),
+                                "OUT": str(self.dir / "out"), "POD": "pod1"})
+        self.assertNotIn("k3y", r.stdout + r.stderr + self.calls())
+        return r, api
+
+    def test_the_readme_holds_the_lines_to_run(self):
+        text = (HERE / "README.md").read_text()
+        for line in ("bash first_run.sh card\n", "bash first_run.sh cpu\n", "CH08_COMMIT", "CH08_USED_S",
+                     '"$(cat boot.sh)"', "vLLM and SGLang are installed"):
+            self.assertIn(line, text)
+
+    def test_the_small_run_on_the_stopped_pod(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                r, api = self.first_run("card", reset=reset)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([r.stdout.count(f"{k} of 4 PASSED") for k in (1, 2, 3, 4)], [1] * 4,
+                                 r.stdout)
+                self.assertEqual("THE NEW NAME RESTARTED" in r.stdout, reset, r.stdout)
+                self.assertEqual("did not restart" in r.stdout, not reset)
+                what = [c for c, _ in api.calls if c != "read"]
+                self.assertEqual(what, ["start", "stopAt", "name", "stop"])
+                self.assertEqual(api.pod["status"], "EXITED")       # and it is not deleted
+                self.assertTrue(list((self.dir / "out").glob("first-run-*/smoke-sglang.log")))
+
+    def test_the_small_run_stops_at_another_fault(self):
+        r, api = self.first_run("card", log="RuntimeError: ninja: build stopped")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("STOP HERE", r.stdout)
+        self.assertNotIn("2 of 4", r.stdout)
+        self.assertEqual([c for c, _ in api.calls if c != "read"], ["start", "stop"])
+
+    def test_the_small_run_when_no_card_is_free(self):
+        r, api = self.first_run("card", refuse=("start",))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("first_run.sh cpu", r.stdout)
+        self.assertEqual([c for c, _ in api.calls], ["start"])
+        r, api = self.first_run("cpu")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 of 4 STAYS OPEN", r.stdout)
+        self.assertIn("4 of 4 PASSED", r.stdout)
+        self.assertEqual([c for c, _ in api.calls if c != "read"],
+                         ["create", "stopAt", "name", "stop", "delete"])
+        self.assertEqual((api.pod["cpu"]["id"], "gpu" in api.pod), ("cpu3c", False))
+
+    def test_a_pod_that_does_not_stop_is_no_pass(self):
+        r, api = self.first_run("cpu", stops_=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("4 of 4 FAILED", r.stdout)
+        self.assertNotIn("delete", [c for c, _ in api.calls])
+
+    def test_every_start_has_a_stop_time_15_minutes_ahead(self):
+        for mode in ("card", "cpu"):
+            _, api = self.first_run(mode, refuse=("name", "stopAt"))        # keep the first one
+            ahead = calendar.timegm(time.strptime(api.pod["stopAt"], "%Y-%m-%dT%H:%M:%SZ")) - time.time()
+            self.assertAlmostEqual(ahead, 900, delta=60, msg=mode)
 
 
 if __name__ == "__main__":

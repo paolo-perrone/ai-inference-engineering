@@ -7,9 +7,11 @@
 # everything outside its volume, results included, so the script refuses to start anywhere
 # else, before it installs or measures anything.
 #
-# Create the pod with its stop time (stopAt) 15 minutes ahead, and move it to the session's
-# end only once /workspace/session.out says "the session ends in". A pod that waits for a
-# laptop bills until its stop time: on 2026-12-24 one idled for 8 hours that way, $5.80.
+# Create the pod with its stop time (stopAt) 15 minutes ahead, and boot.sh as its start command.
+# Move the stop time only once /workspace/session.out says "vLLM and SGLang are installed", to the
+# time that line names: before it, nothing has shown that the pod can stop itself or that the
+# installs end. A pod that waits for a laptop bills until its stop time: on 2026-12-24 one idled
+# for 8 hours that way, $5.80.
 #
 # It ends at 530 minutes or $6.10, whichever comes first (budget.py), counted from
 # SESSION_START, and it stops the pod however it ends: finished, failed, or out of time.
@@ -38,6 +40,9 @@ V=$HOME/venvs M=$HOME/models LOG=$HERE/results/logs
 mkdir -p "$V" "$M" "$LOG"
 
 stop_machine() {
+  # First of all, because boot.sh starts nothing once session.out holds this line. The new name
+  # below may reset the pod, and a second session would then write over this one's logs.
+  echo "$(date -u +%FT%TZ) stopping the pod"
   # The archive is a convenience: the files it holds are already on the volume, so a failed
   # archive loses nothing, and a pod left running for it would pass the session's limit.
   if tar czf "$HERE/ch08-results.tgz" --exclude m05-trace --exclude adapters results; then
@@ -46,23 +51,32 @@ stop_machine() {
     echo "no archive could be written: the results are the files in $HERE/results"
   fi
   sync
-  # A failed session writes its reason into the pod's name, which the stop keeps, so it is not
-  # lost when nobody is copying. It only informs: whatever it returns, the pod stops.
-  [ "${1:-0}" -eq 0 ] || timeout 120 python3 last_words.py || true
+  # On every ending the pod's stop time becomes 10 minutes from now, the way out when the stop
+  # below does not work. What failed goes into the pod's name, which the stop keeps, so it is not
+  # lost when nobody is copying. Whatever this returns, the pod stops.
+  timeout 120 python3 last_words.py "${1:-1}" || true
   # A stopped pod's files cannot be read until its card is free again, so whoever is copying
   # the results gets one more minute for the last lines.
   sleep "${PAUSE:-60}"
-  echo "$(date -u +%FT%TZ) stopping the pod"
   [ -n "${RUNPOD_POD_ID:-}" ] || { echo "RUNPOD_POD_ID is not set: STOP THE MACHINE BY HAND"; return; }
+  # This never returns on a pod: the stop ends it with everything else. A yes from Runpod is no
+  # stopped pod, and a network that is out longer than the first 6 tries must not leave the pod
+  # billing, so it asks once a minute (chapter 11's loop).
+  local once=
+  while :; do
+    ask_for_the_stop $once || echo "the pod did not stop: STOP THE MACHINE BY HAND"
+    once=--once
+    sleep "${STOP_AGAIN_S:-60}"
+    echo "$(date -u +%FT%TZ) the pod is still here: asking again"
+  done
+}
+
+ask_for_the_stop() {
   # Runpod's own API, with the pod's own key. `runpodctl` is no part of the image: on
   # 2026-12-24 this chapter's pods had it and chapter 11's did not, on the same image. Where it
   # is there, it is the second way, and its command is the older "stop pod", not "pod stop".
-  python3 stop_pod.py && return
-  if command -v runpodctl > /dev/null; then
-    runpodctl stop pod "$RUNPOD_POD_ID" && return
-    runpodctl pod stop "$RUNPOD_POD_ID" && return
-  fi
-  echo "the pod did not stop: STOP THE MACHINE BY HAND"
+  python3 stop_pod.py "$@" && return
+  command -v runpodctl > /dev/null && { runpodctl stop pod "$RUNPOD_POD_ID" || runpodctl pod stop "$RUNPOD_POD_ID"; }
 }
 
 if [ "${1:-}" != steps ]; then
@@ -71,21 +85,22 @@ if [ "${1:-}" != steps ]; then
   LEFT=$(( SESSION_START + LIMIT - $(date +%s) ))
   CODE=1
   if [ "$LEFT" -gt 0 ]; then
-    echo "the session ends in $(( LEFT / 60 )) minutes at the latest"
+    echo "the session ends in $(( LEFT / 60 )) minutes at the latest. Leave the pod's stop time where it is until this file says vLLM and SGLang are installed"
     timeout -k 60 "$LEFT" bash "$HERE/session.sh" steps
     CODE=$?
     [ "$CODE" -eq 124 ] && echo "stopped: the session's time is up"
   else
     echo "no time left: check SESSION_START"
   fi
+  echo "the session ended with exit code $CODE"
   stop_machine "$CODE"
   exit "$CODE"
 fi
 
 # Minute 0: a pod that could not stop itself would bill until its stop time, so it is asked
-# before anything is installed.
+# before anything is installed. `runpodctl` is no way round a refusal: it uses the same key.
 if [ -n "${RUNPOD_POD_ID:-}" ] && [ -z "${2:-}" ]; then
-  python3 stop_pod.py --check || command -v runpodctl > /dev/null || exit 1
+  python3 stop_pod.py --check || exit 1
 fi
 
 # ---------------------------------------------------------------- installs, side by side
@@ -116,7 +131,7 @@ install_trtllm() {
 }
 case ${2:-} in vllm|sglang|trtllm) "install_$2"; exit;; esac
 install() { timeout 45m bash "$HERE/session.sh" steps "$1"; echo $? > "$V/$1.exit"; }
-WAITING="vllm sglang trtllm"
+WAITING=" vllm sglang trtllm" SAID=
 for e in $WAITING; do rm -f "$V/$e.exit"; done
 for e in $WAITING; do install "$e" > "$LOG/install-$e.log" 2>&1 & done
 # Each install is read the moment it ends. Without vLLM or SGLang there is no session, so the
@@ -130,6 +145,12 @@ while [ -n "$WAITING" ]; do
     [ "$e" = trtllm ] || exit 1    # the chapter stands without its run; smoke records why
   done
   WAITING=$STILL
+  # Only now is a longer stop time worth its risk. TensorRT-LLM may still be installing.
+  case "$WAITING " in *" vllm "*|*" sglang "*) ;; *) [ -n "$SAID" ] || {
+    echo "vLLM and SGLang are installed. Move the pod's stop time to $(python3 -c 'import sys, time
+print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(float(sys.argv[1])))))' $(( SESSION_START + LIMIT )))"
+    SAID=yes
+  };; esac
   [ -z "$WAITING" ] || sleep 1
 done
 

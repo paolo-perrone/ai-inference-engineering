@@ -184,6 +184,10 @@ class Server:
         if shift is None:
             shift = (1 + sum(map(ord, model_name))) * 10**10        # the adapter is in the key
         keyed = [i + shift for i in ids] if shift else list(ids)
+        if self.c.engine == "sglang":
+            # The real one's limit, 2 tokens under the context, and it says nothing about the cut:
+            # managers/tp_worker.py, get_worker_info; managers/scheduler.py, init_req_max_new_tokens
+            max_tokens = max(0, min(max_tokens, self.c.max_len - 1 - len(ids) - 1))
         own = [next(card.answers) for _ in range(max_tokens)]
         if self.c.engine == "sglang":
             # one token is always computed, so a repeat finds all but the last
@@ -238,6 +242,7 @@ def simulated(card, folder, checkpoint=True):
     swaps = [(E, "serving", card.serving), (E, "clock", card.now), (E, "sleep", card.sleep),
              (E, "post", card.post), (E, "RESULTS", folder), (E, "LOGS", folder / "logs"),
              (E, "card_used_mib", lambda: None), (E, "budget", E.budget),
+             (B, "free_gb", lambda folder: 9.9),
              (E, "cpu_list", lambda n: ",".join(map(str, range(n)))), (B, "wall", card.now),
              (run, "host", lambda: {"memory_gib": 46.6, "processors": {"usable": 12}}),
              (run, "processors", lambda: {"usable": 12}), (run, "installed", lambda a: {}),

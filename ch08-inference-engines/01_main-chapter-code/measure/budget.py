@@ -19,6 +19,7 @@ GPU_PER_HOUR, DISK_GB, DISK_PER_GB_MONTH = 0.69, 110, 0.10
 HOURS_PER_MONTH = 730
 
 VOLUME = "/workspace"
+VOLUME_GB = 10              # the size it is created with; the results need 5
 MOUNTED = os.path.ismount   # with no volume, /workspace is a folder on the disk that is lost
 
 wall = time.time            # simulate.py replaces it
@@ -34,6 +35,26 @@ def lost_when_stopped(folder):
     if not MOUNTED(VOLUME):
         return f"no volume disk is mounted at {VOLUME}, so it is erased when the pod stops"
     return None
+
+
+def free_gb(folder):
+    """GB free for the results in `folder`.
+
+    A pod's volume shows the free space of the whole host, 142,089 GB for a volume of 10 GB on
+    2026-12-24, so on a pod it is the volume's own size less what is already on it.
+    """
+    s = os.statvfs(folder)
+    free = s.f_bavail * s.f_frsize / 1e9
+    if not os.environ.get("RUNPOD_POD_ID"):
+        return free
+    used = 0
+    for where, _, files in os.walk(VOLUME):
+        for f in files:
+            try:
+                used += os.lstat(os.path.join(where, f)).st_blocks * 512
+            except OSError:
+                pass                            # it was deleted meanwhile
+    return min(free, VOLUME_GB - used / 1e9)
 
 
 class OutOfTime(BaseException):

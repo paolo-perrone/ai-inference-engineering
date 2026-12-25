@@ -3,7 +3,7 @@
 
   python run.py --list              the ids in the order to run them
   python run.py m04 --dry-run       every command and prompt size, no GPU, no engine needed
-  python run.py smoke               the first 10 minutes: every way a session has to fail early
+  python run.py smoke               the first 12 minutes: every way a session has to fail early
   python run.py all                 smoke, then m01 to m08; stops when smoke fails
   python run.py report              predicted beside measured, and the win into baseline.json
 
@@ -42,7 +42,7 @@ import session as S  # noqa: E402
 
 ORDER = ["smoke", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08"]
 TITLES = {
-    "smoke": "the host, the installs, then one start and 3 requests on each engine",
+    "smoke": "the host, the installs, one start and 3 requests on each engine, SGLang's longest",
     "m01": "each engine's start at 131,072: pool, backend, runner, chunk, ids, cache report, reset",
     "m02": "agent A's warm turn by stage: 50 and 875 new tokens, tokenizers, 4 and 8 vCPUs",
     "m03": "chapter 5's server with suffix decoding on, off, and off with V1 forced",
@@ -53,7 +53,7 @@ TITLES = {
     "m08": "the 7B beside Qwen2.5-Coder-1.5B on one card: both starts and both steps",
 }
 # L4 minutes as coded, printed by `python simulate.py`, which test_run.py compares with these.
-MINUTES = {"smoke": 11, "m01": 27, "m02": 27, "m03": 21, "m04": 141, "m05": 10, "m06": 33,
+MINUTES = {"smoke": 12, "m01": 27, "m02": 27, "m03": 21, "m04": 141, "m05": 10, "m06": 33,
            "m07": 12, "m08": 14}
 SETUP_MINUTES = 22        # installs and downloads before smoke: the review's 20, plus the copy
 # The plan's predictions, written before the run; report prints each beside its measure.
@@ -82,6 +82,7 @@ HOST_TIER_GIB = 14
 HOST_TIER_NEEDS_GIB = 32
 SMALL_INSTANCE_GIB = 16                 # g6.xlarge and g2-standard-4
 SMOKE_TOKENS = 40_000                   # past 32,768, so an answer proves the length limit
+LONG_SPARE = 8                          # tokens m01's long prompt and its answer leave unused
 POOL_FLOOR = 0.97                       # an engine's pool may miss vLLM's by this much
 COLD_FLOOR_S = 30                       # a cold 128k prefill cannot beat the L4's 35.6 s floor
 LENGTHS = (50, 875)
@@ -330,11 +331,29 @@ def turns_or_shape(a):
     return S.build(prompts.Tokens(None), None), tok, root
 
 
+def long_prompt(tok, root):
+    """The planted-fact prompt that, with its 32-token answer, fills the context but for 8 tokens.
+
+    SGLang 0.5.20 keeps 2 tokens of the context for itself and shortens the answer to what is
+    left, without an error (managers/tp_worker.py, get_worker_info: the context less 1;
+    managers/scheduler.py, init_req_max_new_tokens: less 1 again). With a prompt that filled
+    the context it would write 30 tokens of the 32, and `send` would refuse the reply.
+    """
+    return prompts.needle_trials(tok, root, E.MAX_LEN - LONG_SPARE, 1)[0]
+
+
+def planted_fact(ad, url, c, needle):
+    r = E.send(ad, url, c, ids=needle["prompt"], max_tokens=prompts.NEEDLE_ANSWER_TOKENS)
+    return {"recovered": prompts.recovered(r["text"], needle["value"]),
+            "prompt_tokens": needle["prompt_tokens"], "ttft_s": r["ttft_s"],
+            "answer": r["text"][:120]}
+
+
 def mini(tok):
     return prompts.mini_prompt_ids(tok) if tok.exact else list(range(1_457))
 
 
-# ------------------------------------------------------------------ smoke, the first 10 minutes
+# ------------------------------------------------------------------ smoke, the first 12 minutes
 
 class SmokeFailed(Exception):
     pass
@@ -364,14 +383,15 @@ def smoke(a):
     if a.dry_run:
         for c in (tiered, *sgls, trt):
             show(ads[c.engine], c, " if the one before runs out of memory" if c.extra else "")
-        print(f"  {len(ids):,} tokens twice, a reset the moment the stream closes, once more")
+        print(f"  {len(ids):,} tokens twice, a reset the moment the stream closes, once more; then "
+              f"SGLang gets m01's prompt of {E.MAX_LEN - LONG_SPARE - prompts.NEEDLE_ANSWER_TOKENS:,}")
         return
     res = Result("smoke", a, ["host", "vllm", "sglang"])
 
     def the_host(entry):
         h, c = host(), card()
         entry.update(host=h, card=c)
-        free = os.statvfs(HERE).f_bavail * os.statvfs(HERE).f_frsize / 1e9
+        free = B.free_gb(HERE)
         require(entry, "memory_gib", h["memory_gib"], (h["memory_gib"] or 0) >= HOST_TIER_NEEDS_GIB,
                 f"{HOST_TIER_NEEDS_GIB} or more in this container")
         require(entry, "processors", h["processors"], h["processors"]["usable"] >= 8, "8 or more")
@@ -389,8 +409,9 @@ def smoke(a):
             require(entry, f"imports_{engine}", r.stderr[-400:] if r.returncode else "clean",
                     r.returncode == 0, f"import {mods}")
 
-    def three_requests(entry, ad, c, low, external=False):
-        """The same prompt twice, then once more after a reset sent the moment the stream closes."""
+    def three_requests(entry, ad, c, low, external=False, needle=None):
+        """The same prompt twice, then once more after a reset sent the moment the stream closes.
+        `needle` is one more request, as long as the longest that m01 sends."""
         with started(ad, c, res, entry) as (url, _):
             got = entry["cached_tokens"] = []
             one = E.send(ad, url, c, ids=ids, max_tokens=SHORT)
@@ -410,13 +431,17 @@ def smoke(a):
                 require(entry, "pool_tokens", pool, (pool or 0) >= POOL_FLOOR * radix.POOL,
                         f"{int(POOL_FLOOR * radix.POOL):,} or more")
             entry["ttft_s"] = one["ttft_s"]
+            if needle:
+                entry["planted_fact"] = planted_fact(ad, url, c, needle)
 
     def sglang(entry):
         """A start or a request that ran out of the card's memory is tried again with more room.
-        Any other failure is not: more room would not change it."""
+        Any other failure is not: more room would not change it. m01's longest request is sent
+        here too, because SGLang cuts an answer that does not fit and m04 needs m01's probe."""
+        needle = long_prompt(tok, root)
         for c in sgls:
             try:
-                three_requests(entry, ads["sglang"], c, SMOKE_TOKENS - 64)
+                three_requests(entry, ads["sglang"], c, SMOKE_TOKENS - 64, needle=needle)
                 entry["extra"] = c.extra
                 return
             except (E.StartFailed, E.RequestFailed) as e:
@@ -478,7 +503,7 @@ def m01(a):
         return
     res = Result("m01", a, a.engines)
     short = prompts.filler(tok, root, 2_048)
-    needle = prompts.needle_trials(tok, root, E.MAX_LEN, 1)[0]
+    needle = long_prompt(tok, root)
 
     def probe(entry, name):
         ad, c = ads[name], configs[name]
@@ -507,10 +532,7 @@ def m01(a):
             entry["reset_empties_cache"] = bool(checks["reset"].get("accepted")) and \
                 checks["after_reset"].get("cached_tokens") == 0
             res.save()
-            r = E.send(ad, url, c, ids=needle["prompt"], max_tokens=prompts.NEEDLE_ANSWER_TOKENS)
-            entry["planted_fact"] = {"recovered": prompts.recovered(r["text"], needle["value"]),
-                                     "prompt_tokens": needle["prompt_tokens"],
-                                     "ttft_s": r["ttft_s"], "answer": r["text"][:120]}
+            entry["planted_fact"] = planted_fact(ad, url, c, needle)
         if not entry["takes_token_ids"]:
             raise RuntimeError(f"it takes no token ids: {checks['ids']['error']}")
         if not entry["parsed"].get("pool_tokens"):
