@@ -14,6 +14,8 @@ engines.py       vLLM 0.30.0, SGLang 0.5.20 and TensorRT-LLM 1.2.1 behind one in
 session.py       the prompts, as token ids and as text that tokenizes back to them
 host_stages.py   the tokenizers and the block hashing, timed in their own process
 quantize_fp8.py  TensorRT-LLM's FP8 checkpoint, made once with ModelOpt
+stop_pod.py      stops the pod with the pod's own key, with or without runpodctl (chapter 11's)
+last_words.py    writes why a session failed into the pod's name, before the stop
 simulate.py      the whole session on a simulated card: its minutes, and the failure tests
 fixtures.md      each prediction of the plan with the field that measures it
 test_run.py      the tests; no GPU
@@ -28,7 +30,7 @@ planted-fact check) and `engine.py` (the YaRN override), and the mini-session's
 ## On a laptop first
 
 ```bash
-python3 test_run.py              # every test, about 40 seconds
+python3 test_run.py              # every test, about 90 seconds
 python3 run.py all --dry-run     # every command each id would run
 python3 simulate.py              # the minutes each id takes as coded, and the cost
 ```
@@ -49,6 +51,8 @@ volume, where the results survive the stop.
    session ends in". If the session never starts, Runpod stops the pod after 15 minutes.
 3. Copy `results/*.json` off as they land, and `ch08-results.tgz` at the end. The script
    stops the pod itself, whether it finished, failed or ran out of time.
+   A failed session first writes its reason into the pod's name in Runpod's list, where it
+   survives the stop with nobody watching. The full logs stay on the pod's volume.
 4. Delete the pod once the results are copied. A stopped pod still bills its volume.
 
 `session.sh` installs the 3 engines side by side and runs `run.py all`, which opens with
@@ -78,8 +82,18 @@ id again does only what is missing. `ok` is true only when every arm has its num
 
 ## What is not checked on a laptop
 
-Until `results/smoke.json` says `ok`, no engine has answered a request on the card. Every
-flag was read in its engine's source at the pinned version. The smoke run settles what the
-source cannot: whether SGLang's forward pass fits in the 2.2 GiB its raised memory share
-leaves, whether TensorRT-LLM 1.2.1 starts on the L4 at all (NVIDIA's hardware list names L20,
-L40 and L40S), and whether the host tier lets go of its blocks when it is asked to.
+vLLM passed its smoke run on the L4 on 2026-12-24, host tier and reset included. SGLang and
+TensorRT-LLM have not answered a request there yet.
+
+- **SGLang.** Its start that day had 0.58 GiB left for a first pass that needs 0.59, because
+  its default table for 2,048 requests took 1.00 GiB. It now plans for 8, which leaves
+  1.7 GiB by the same arithmetic. The
+  memory its 50 prefill graphs take is an estimate, so a start that runs out of memory is
+  tried once more without them, and `smoke.json` records which one worked. A FlashInfer kernel
+  that does not compile would still stop it: SGLang compiles them in its first pass.
+- **TensorRT-LLM.** It has never started on an L4, and NVIDIA's hardware list names L20, L40
+  and L40S. An import that fails leaves its whole error in `results/logs/smoke-trtllm.log`:
+  most of its dependencies carry no version. Its worker starts through MPI, which can fail on
+  its own. Without it the session goes on.
+- **The reason in the pod's name.** Both calls were tested against a stand-in for Runpod's API,
+  never on a pod.

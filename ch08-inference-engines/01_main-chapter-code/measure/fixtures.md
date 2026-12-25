@@ -42,8 +42,10 @@ placeholders to fill. Every field sits under `arms`.
    with suffix decoding on, and m06. m04 pins its pool, and the rest read none.
 4. **The pool of the win's 2 runs is vLLM's own,** as m01 read it, and the other engines are
    set to the same number.
-5. **SGLang starts with 0.90 of the card's free memory and decode graphs for 8 sessions.** Its
-   default share leaves about 120,000 tokens, less than one session.
+5. **SGLang starts with 0.895 of the card's free memory, and room and decode graphs for 8
+   requests.** Its default share leaves about 120,000 tokens, less than one session, and its
+   default table for 2,048 requests takes 1.00 GiB of what the graphs need. When its prefill
+   graphs still do not fit, it runs without them, and `smoke.json` says so.
 6. **m03 times suffix decoding with its tree of earlier answers off,** as chapter 5 did, on
    the mini-session's first turn and not its 5 recorded ones.
 7. **The adapters are random.** 2 rank-16 adapters on q, k, v and o of all 28 layers. The

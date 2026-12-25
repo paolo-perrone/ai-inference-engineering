@@ -281,6 +281,11 @@ def adapters(a):
     return {name: E.adapter(name, versions(a), bins) for name in E.ADAPTERS}
 
 
+def room_for(engine):
+    """The extra flags SGLang's smoke run needed to fit on the card, for every later start."""
+    return ((arm("smoke", engine) or {}).get("extra") or []) if engine == "sglang" else []
+
+
 def show(ad, c, note=""):
     argv, env = ad.command(c, 8000)
     if c.cpus:
@@ -351,13 +356,14 @@ def smoke(a):
     ids = turns[0]["ids"][:SMOKE_TOKENS]
     tiered = Config("smoke-vllm", pool_tokens=radix.POOL, offload_gib=HOST_TIER_GIB,
                     tokenizer="rust")
-    sgl = Config("smoke-sglang", engine="sglang", model=model_for("sglang", a))
+    sgls = [Config("smoke-sglang" + "-no-prefill-graphs" * bool(extra), engine="sglang",
+                   model=model_for("sglang", a), extra=extra) for extra in E.SGLANG_ROOM]
     # The bf16 copy: its answer to a 40,000-token prompt proves the length limit is gone
     # before 10 minutes go into the FP8 checkpoint.
     trt = Config("smoke-trtllm", engine="trtllm", model=str(a.yarn_dir), fp8_weights=False)
     if a.dry_run:
-        for c in (tiered, sgl, trt):
-            show(ads[c.engine], c)
+        for c in (tiered, *sgls, trt):
+            show(ads[c.engine], c, " if the one before runs out of memory" if c.extra else "")
         print(f"  {len(ids):,} tokens twice, a reset the moment the stream closes, once more")
         return
     res = Result("smoke", a, ["host", "vllm", "sglang"])
@@ -405,12 +411,30 @@ def smoke(a):
                         f"{int(POOL_FLOOR * radix.POOL):,} or more")
             entry["ttft_s"] = one["ttft_s"]
 
+    def sglang(entry):
+        """A start or a request that ran out of the card's memory is tried again with more room.
+        Any other failure is not: more room would not change it."""
+        for c in sgls:
+            try:
+                three_requests(entry, ads["sglang"], c, SMOKE_TOKENS - 64)
+                entry["extra"] = c.extra
+                return
+            except (E.StartFailed, E.RequestFailed) as e:
+                if c is sgls[-1] or not E.ran_out_of_memory(c.name):
+                    raise
+                entry.setdefault("out_of_memory", {})[c.name] = str(e)
+                res.save()
+
     def trtllm(entry):
         if not os.path.exists(python_of("trtllm", a)):
             raise E.NotInstalled({"first_error_line": "TensorRT-LLM is not installed here",
                                   "not_installed": True})
         r = subprocess.run([python_of("trtllm", a), "-c", "import tensorrt_llm"], timeout=300,
                            capture_output=True, text=True)
+        # Many of its dependencies carry no version, so an import that worked last month can
+        # fail today, and the whole reason is worth keeping.
+        E.LOGS.mkdir(parents=True, exist_ok=True)
+        (E.LOGS / "smoke-trtllm.log").write_text(r.stdout + r.stderr, encoding="utf-8")
         require(entry, "imports_trtllm", r.stderr[-400:] if r.returncode else "clean",
                 r.returncode == 0, "import tensorrt_llm")
         three_requests(entry, ads["trtllm"], trt, SMOKE_TOKENS - 64)
@@ -418,8 +442,7 @@ def smoke(a):
 
     steps = [("host", the_host),
              ("vllm", lambda e: three_requests(e, ads["vllm"], tiered, 39_984, external=True)),
-             ("sglang", lambda e: three_requests(e, ads["sglang"], sgl, SMOKE_TOKENS - 64)),
-             ("trtllm", trtllm)]
+             ("sglang", sglang), ("trtllm", trtllm)]
     failed = []
     for key, fn in steps:
         if key in ("sglang", "trtllm") and key not in a.engines:
@@ -447,7 +470,8 @@ def need_m01(a):
 def m01(a):
     tok, root = tokens(a)
     ads = adapters(a)
-    configs = {n: Config(f"m01-{n}", engine=n, model=model_for(n, a)) for n in a.engines}
+    configs = {n: Config(f"m01-{n}", engine=n, model=model_for(n, a), extra=room_for(n))
+               for n in a.engines}
     if a.dry_run:
         for n, c in configs.items():
             show(ads[n], c, " twice" if n == "vllm" else "")
@@ -778,8 +802,8 @@ def m04(a):
     plan = [("vllm", Config("m04-vllm", pool_tokens=pool), False),
             ("vllm_host_tier", Config("m04-vllm-tier14", pool_tokens=pool,
                                       offload_gib=HOST_TIER_GIB), True)]
-    plan += [(n, Config(f"m04-{n}", engine=n, model=model_for(n, a), pool_tokens=pool), False)
-             for n in a.engines if n != "vllm"]
+    plan += [(n, Config(f"m04-{n}", engine=n, model=model_for(n, a), pool_tokens=pool,
+                        extra=room_for(n)), False) for n in a.engines if n != "vllm"]
     if a.dry_run:
         for _, c, _ in plan:
             show(ads[c.engine], c)

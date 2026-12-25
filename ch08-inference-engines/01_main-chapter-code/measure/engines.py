@@ -57,10 +57,21 @@ budget = Budget()                               # run.py replaces it; this one h
 # SGLang 0.5.20 keeps 7,280 MiB of a 24 GB card back by default (arg_groups/memory_hook.py),
 # which leaves about 120,000 tokens, less than one session. Its pool is the free memory
 # after the weights less (1 - fraction) of the free memory before them
-# (mem_cache/kv_cache_configurator.py, _profile_available_bytes). With the 21.84 GiB chapter
-# 6 found free and 8.2 to 8.6 GiB of FP8 weights, 0.90 gives 207,000 to 214,000 tokens and
-# leaves 2.2 GiB for the forward pass. Arithmetic, until the smoke run reads the log.
-SGLANG_MEM_FRACTION = 0.90
+# (mem_cache/kv_cache_configurator.py, _profile_available_bytes). On 2026-12-24 the L4 had
+# 21.80 GiB free before the weights and 13.37 after, so 0.895 gives about 207,000 tokens and leaves
+# 2.29 GiB for everything else.
+SGLANG_MEM_FRACTION = 0.895
+# Out of that room come FlashInfer's 512 MiB workspace for Qwen2 (layers/attention/
+# flashinfer_backend.py) and a table of one row for each request it may run and one 4-byte
+# column for each token of the context. By default it plans for 2,048 requests, whatever the
+# pool holds, and at 131,072 tokens that table takes 1.00 GiB. It left 0.58 GiB for a first
+# pass of 4,096 tokens that needs 0.59, and the start on 2026-12-24 could not finish. This
+# session runs one request at a time.
+SGLANG_MAX_REQUESTS = 8
+# What the smoke run tries, in order. The 50 prefill graphs take memory that no published
+# number gives for this card, about 8 MiB each by SGLang's own estimate. If they do not fit,
+# SGLang starts without them, and m01 and m04 use the start that worked.
+SGLANG_ROOM = ([], ["--cuda-graph-backend-prefill", "disabled"])
 
 # The YaRN setting Qwen's model card documents, for engines that read config.json. Chapter 6
 # passes the same setting to vLLM 0.30.0 as rope_parameters (its engine.py, YARN_V030).
@@ -235,7 +246,8 @@ class Sglang:
              "--max-total-tokens", "--chunked-prefill-size", "--tokenizer-backend",
              "--enable-cache-report", "--enable-lora", "--lora-paths", "--max-lora-rank",
              "--max-loras-per-batch", "--mem-fraction-static", "--attention-backend",
-             "--log-level", "--cuda-graph-max-bs-decode"}
+             "--log-level", "--cuda-graph-max-bs-decode", "--cuda-graph-backend-prefill",
+             "--max-running-requests"}
 
     def __init__(self, version=VERSIONS["sglang"], bin_dir=None):
         self.version = version
@@ -260,7 +272,8 @@ class Sglang:
             f += ["--enable-lora", "--max-lora-rank", str(c.lora_rank), "--lora-paths"]
             f += [f"{k}={v}" for k, v in c.lora.items()]
         f += ["--mem-fraction-static", str(c.gpu_fraction or SGLANG_MEM_FRACTION),
-              "--cuda-graph-max-bs-decode", "8"]    # one session at a time: 8 of the default 48
+              "--max-running-requests", str(SGLANG_MAX_REQUESTS),
+              "--cuda-graph-max-bs-decode", str(SGLANG_MAX_REQUESTS)]    # of the default 48
         return f + list(c.extra), {}
 
     def parse(self, text):
@@ -746,6 +759,14 @@ def stop(proc, log, seen=()):
 def _live(mine):
     now = processes()
     return [pid for pid, start in mine if pid in now and now[pid][2] == start]
+
+
+def ran_out_of_memory(name):
+    """Whether the last server started as `name` said the card had no memory left."""
+    path = LOGS / f"{name}.log"
+    text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    return bool(re.search(r"OutOfMemoryError|CUDA out of memory|CUDA error: out of memory|"
+                          r"CUDA_ERROR_OUT_OF_MEMORY", text))
 
 
 def parsed_log(ad, log_path):

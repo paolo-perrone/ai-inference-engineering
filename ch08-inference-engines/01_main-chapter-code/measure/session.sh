@@ -46,14 +46,23 @@ stop_machine() {
     echo "no archive could be written: the results are the files in $HERE/results"
   fi
   sync
+  # A failed session writes its reason into the pod's name, which the stop keeps, so it is not
+  # lost when nobody is copying. It only informs: whatever it returns, the pod stops.
+  [ "${1:-0}" -eq 0 ] || timeout 120 python3 last_words.py || true
   # A stopped pod's files cannot be read until its card is free again, so whoever is copying
   # the results gets one more minute for the last lines.
   sleep "${PAUSE:-60}"
   echo "$(date -u +%FT%TZ) stopping the pod"
   [ -n "${RUNPOD_POD_ID:-}" ] || { echo "RUNPOD_POD_ID is not set: STOP THE MACHINE BY HAND"; return; }
-  # The command inside Runpod's image is the older one: "stop pod", not "pod stop".
-  runpodctl stop pod "$RUNPOD_POD_ID" || runpodctl pod stop "$RUNPOD_POD_ID" ||
-    echo "the pod did not stop: STOP THE MACHINE BY HAND"
+  # Runpod's own API, with the pod's own key. `runpodctl` is no part of the image: on
+  # 2026-12-24 this chapter's pods had it and chapter 11's did not, on the same image. Where it
+  # is there, it is the second way, and its command is the older "stop pod", not "pod stop".
+  python3 stop_pod.py && return
+  if command -v runpodctl > /dev/null; then
+    runpodctl stop pod "$RUNPOD_POD_ID" && return
+    runpodctl pod stop "$RUNPOD_POD_ID" && return
+  fi
+  echo "the pod did not stop: STOP THE MACHINE BY HAND"
 }
 
 if [ "${1:-}" != steps ]; then
@@ -69,8 +78,14 @@ if [ "${1:-}" != steps ]; then
   else
     echo "no time left: check SESSION_START"
   fi
-  stop_machine
+  stop_machine "$CODE"
   exit "$CODE"
+fi
+
+# Minute 0: a pod that could not stop itself would bill until its stop time, so it is asked
+# before anything is installed.
+if [ -n "${RUNPOD_POD_ID:-}" ] && [ -z "${2:-}" ]; then
+  python3 stop_pod.py --check || command -v runpodctl > /dev/null || exit 1
 fi
 
 # ---------------------------------------------------------------- installs, side by side

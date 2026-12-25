@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import budget as B  # noqa: E402
 import engines as E  # noqa: E402
+import last_words as L  # noqa: E402
 import radix  # noqa: E402
 import run  # noqa: E402
 import session as S  # noqa: E402
@@ -136,6 +137,24 @@ class Parsers(unittest.TestCase):
         self.assertEqual((t["steps"], t["top_kernels"]), (2, [["gemm", 56, 56.0]]))
 
 
+# SGLang 0.5.20's memory on the L4 for this model, in MiB, from its source.
+SGLANG_WORKSPACE_MIB = 512                      # layers/attention/flashinfer_backend.py, Qwen2
+SGLANG_OUTPUT_MIB = 4_096 * 3_584 * 2 / 2**20   # the graphs' shared output, 28
+# The first pass is widest inside the MLP (models/qwen2.py): the residual, the MLP's input and
+# its output, the 2 halves of gate_up, their product, and the FP8 copy of that product.
+SGLANG_PASS_MIB = 4_096 * (3 * 3_584 * 2 + 2 * 18_944 * 2 + 18_944 * 2 + 18_944) / 2**20   # 602
+
+
+def sglang_start(fraction, requests, before=21.80, after=13.37):
+    """(pool tokens, MiB free when the first capture starts), from the card's free GiB before
+    and after the weights, as the L4 logged them on 2026-12-24."""
+    pool = int((after - before * (1 - fraction)) * 2**30 / E.BYTES_PER_TOKEN)
+    # 28 layers, 2 tensors each; PyTorch takes memory from the card in steps of 2 MiB
+    tensors = 56 * 2 * -(-(pool + 1) * 1_024 // 2**21)
+    table = (requests + 1) * (E.MAX_LEN + 4) * 4 / 2**20        # mem_cache/memory_pool.py
+    return pool, after * 1024 - tensors - table - SGLANG_WORKSPACE_MIB
+
+
 class Commands(unittest.TestCase):
     def test_every_flag_is_one_the_engine_has(self):
         c = E.Config("x", suffix=True, suffix_isolated=True, offload_gib=14, pool_tokens=1000,
@@ -155,11 +174,29 @@ class Commands(unittest.TestCase):
         self.assertEqual(E.Vllm().command(plug, 1)[1]["VLLM_PLUGINS"], "beneath")
 
     def test_sglang_asks_for_room_for_the_session(self):
+        f, requests = self.sglang_room()
+        pool, _ = sglang_start(f, requests)
+        self.assertGreater(pool, radix.POOL)
+
+    def sglang_room(self):
         argv, _ = E.Sglang().command(E.Config("x", engine="sglang"), 1)
-        f = float(argv[argv.index("--mem-fraction-static") + 1])
-        for weights in (8.2, 8.6):            # GiB; the pool formula of kv_cache_configurator.py
-            pool = (21.84 - weights - 21.84 * (1 - f)) * 2**30 / E.BYTES_PER_TOKEN
-            self.assertGreater(pool, radix.POOL)
+        return (float(argv[argv.index("--mem-fraction-static") + 1]),
+                int(argv[argv.index("--max-running-requests") + 1]))
+
+    def test_the_sglang_budget_is_the_one_the_l4_logged(self):
+        """The fourth start of 2026-12-24: 209,495 tokens, 1.10 GB free after the pool, 0.58
+        before the first capture. That capture needs more, so the start could not finish."""
+        pool, free = sglang_start(0.90, 2_048)
+        self.assertAlmostEqual(pool, 209_495, delta=150)        # the log rounds to 0.01 GB
+        self.assertAlmostEqual((free + SGLANG_WORKSPACE_MIB) / 1024, 1.10, delta=0.02)
+        self.assertAlmostEqual(free / 1024, 0.58, delta=0.03)
+        self.assertGreater(SGLANG_PASS_MIB + SGLANG_OUTPUT_MIB, 0.585 * 1024)
+
+    def test_sglang_has_room_to_capture_its_graphs(self):
+        """Even when the warm-up's memory stays cached while the graphs take their own."""
+        _, free = sglang_start(*self.sglang_room())
+        graphs = 50 * 8 + 4 * 2 * 2             # MiB, SGLang's estimate: arg_groups/memory_hook.py
+        self.assertGreater(free, 2 * SGLANG_PASS_MIB + SGLANG_OUTPUT_MIB + graphs)
 
     def test_a_home_folder_in_a_bin_path(self):
         self.assertEqual(E.Vllm(bin_dir="~/v/bin").exe(), os.path.expanduser("~/v/bin/vllm"))
@@ -296,6 +333,33 @@ class Failures(unittest.TestCase):
         self.assertEqual([k for k, v in self.arms("smoke").items() if v.get("error")],
                          ["vllm", "sglang"])
         self.assertTrue(self.arms("smoke")["trtllm"]["ok"])
+
+    def test_sglang_out_of_memory_starts_again_with_more_room(self):
+        card = self.go(["smoke", "m01", "m04"], no_memory=("smoke-sglang",))
+        a = self.arms("smoke")["sglang"]
+        self.assertTrue(a["ok"])
+        self.assertIn("OutOfMemoryError", a["out_of_memory"]["smoke-sglang"])
+        self.assertEqual(card.starts[1:3], ["smoke-sglang", "smoke-sglang-no-prefill-graphs"])
+        for name in ("m01", "m04"):             # the start that worked is the one measured
+            c = [x["shell"] for x in json.loads((self.dir / f"{name}.json").read_text())["commands"]
+                 if x["note"] == f"{name}-sglang"]
+            self.assertTrue(c and all("--cuda-graph-backend-prefill disabled" in x for x in c), c)
+
+    def test_sglang_starts_once_when_nothing_ran_out(self):
+        card = self.go(["smoke", "m01"])
+        self.assertNotIn("smoke-sglang-no-prefill-graphs", card.starts)
+        self.assertNotIn("--cuda-graph-backend-prefill", (self.dir / "m01.json").read_text())
+        (self.dir / "smoke.json").unlink()
+        with self.assertRaises(SystemExit):     # any other failure is not tried again
+            card = Z.Card(no_start=("smoke-sglang",))
+            with Z.simulated(card, self.dir):
+                quiet(run.main, ["smoke"])
+        self.assertNotIn("smoke-sglang-no-prefill-graphs", card.starts)
+
+    def test_sglang_with_no_room_at_all_stops_the_session(self):
+        with self.assertRaises(SystemExit):
+            self.go(["smoke"], no_memory=("smoke-sglang", "smoke-sglang-no-prefill-graphs"))
+        self.assertIn("OutOfMemoryError", self.arms("smoke")["sglang"]["error"])
 
     def test_smoke_leaves_out_tensorrt_and_stops_for_the_others(self):
         self.go(["smoke", "m01"], no_long=("trtllm",))
@@ -633,17 +697,129 @@ class Processes(unittest.TestCase):
                 E.wait_for_empty_card("t")
 
 
+class Runpod(http.server.ThreadingHTTPServer):
+    """Runpod's API as the scripts use it. `refuse` names the calls it answers with 403."""
+
+    def __init__(self, refuse=(), longest=191):
+        self.calls, self.refuse, self.longest = [], refuse, longest
+        self.pod = {"id": "pod1", "name": "aie-ch08-l4-e"}
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server_port}"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self):
+            s = self.server
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.loads(raw) if raw else {}
+            what = ("stop" if "podStop" in str(body) or body.get("action") == "stop" else
+                    next(iter(body), "read") if self.command == "PATCH" else "read")
+            code = (401 if self.headers["Authorization"] != "Bearer k3y" else
+                    403 if what in s.refuse else 200)
+            if what == "name" and len(body["name"]) > s.longest:
+                code = 422
+            if code == 200 and what in ("name", "stopAt"):
+                s.pod.update(body)
+            s.calls.append((what, code))
+            out = ({"data": {"podStop": {"id": "pod1", "desiredStatus": "EXITED"},
+                             "pod": s.pod}} if self.path == "/graphql" else s.pod)
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(json.dumps(out).encode())
+        do_GET = do_POST = do_PATCH = answer
+
+    def stops(self):
+        return self.calls.count(("stop", 200))
+
+
+OOM = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 148.00 MiB."
+
+
+class LastWords(unittest.TestCase):
+    """What leaves the pod when a session fails, read back from the stand-in's pod record."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = pathlib.Path(d.name)
+        (self.dir / "logs").mkdir()
+
+    def say(self, key="k3y", **kw):
+        api = Runpod(**kw)
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        env = {"RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": key}
+        with mock.patch.dict(os.environ, env), mock.patch.object(L, "API", api.url):
+            code, out = quiet(L.main, self.dir)
+        return code, out, api
+
+    def smoke(self):
+        (self.dir / "smoke.json").write_text(json.dumps({"arms": {
+            "vllm": {"ok": True},
+            "sglang": {"ok": False, "error": OOM, "start": {"log": "smoke-sglang.log"}},
+            "trtllm": {"ok": False, "error": "SmokeFailed: imports_trtllm is ImportError: libx"}}}))
+        (self.dir / "session.json").write_text('{"started_epoch": 1.0}')
+        (self.dir / "logs" / "smoke-sglang.log").write_text(
+            "first line\n  0%|  | 0/50\rCapturing 4096\n" + "filler\n" * 40 + OOM + "\nkey k3y\n")
+
+    def test_the_pods_name_says_which_step_failed_and_why(self):
+        self.smoke()
+        code, out, api = self.say(longest=1_000)
+        self.assertEqual(code, 0, out)
+        name = api.pod["name"]
+        self.assertTrue(name.startswith("aie-ch08-l4-e FAILED: smoke sglang: " + OOM), name)
+        self.assertIn("libx", name)
+        self.assertNotIn("vllm:", name)
+        self.assertIn("filler", out)                    # the log's own last lines are printed
+        self.assertNotIn("first line", out)
+        self.assertNotIn("k3y", out + name)
+        self.assertEqual([c for c, _ in api.calls][0], "stopAt")
+        self.assertIn("stopAt", api.pod)
+
+    def test_a_name_too_long_is_cut_and_a_second_failure_replaces_the_first(self):
+        self.smoke()
+        _, _, api = self.say(longest=191)
+        self.assertIn(OOM, api.pod["name"])
+        self.assertLessEqual(len(api.pod["name"]), 191)
+        with mock.patch.dict(os.environ, {"RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": "k3y"}), \
+                mock.patch.object(L, "API", api.url):
+            quiet(L.main, self.dir)
+        self.assertEqual(api.pod["name"].count("FAILED"), 1)
+
+    def test_no_name_without_a_stop_time_first(self):
+        self.smoke()
+        code, out, api = self.say(refuse=("stopAt",))
+        self.assertEqual((code, api.calls), (1, [("stopAt", 403)]))
+        self.assertIn("not sent", out)
+        self.assertIn(OOM, out)
+
+    def test_a_failure_before_any_result(self):
+        """An install that failed wrote no result, and an arm cut short wrote no error."""
+        (self.dir / "logs" / "install-sglang.log").write_text("error: no space left on device\n")
+        self.assertIn("install-sglang: error: no space left", self.say()[2].pod["name"])
+        (self.dir / "smoke.json").write_text('{"arms": {"sglang": {"ok": false}}}')
+        self.assertIn("smoke sglang: it was running", self.say()[2].pod["name"])
+
+
 class SessionScript(unittest.TestCase):
     """session.sh with stand-ins: does the pod stop however the steps end?"""
 
-    def go(self, python, left=600, place="volume", mounted=True, tar=None, uv=""):
+    def go(self, python, left=600, place="volume", mounted=True, tar=None, uv="", refuse=(),
+           ctl=True, key="k3y"):
+        self.api = Runpod(refuse)
+        self.addCleanup(self.api.server_close)
+        self.addCleanup(self.api.shutdown)
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             b, m = d / "bin", d / place / "01" / "measure"
             b.mkdir()
             m.mkdir(parents=True)
             (d / "volume").mkdir(exist_ok=True)
-            (m / "session.sh").write_text((HERE / "session.sh").read_text())
+            for f in ("session.sh", "stop_pod.py", "last_words.py"):
+                (m / f).write_text((HERE / f).read_text())
             # The same file with a stand-in for the volume Runpod mounts at /workspace.
             code = (HERE / "budget.py").read_text()
             for old, new in (('VOLUME = "/workspace"', f'VOLUME = "{d / "volume"}"'),
@@ -657,7 +833,8 @@ class SessionScript(unittest.TestCase):
                 (b / name).write_text(body)
                 (b / name).chmod(0o755)
             tool("python3", f'#!/bin/bash\n[ "$1" = -m ] && exit 0\nexec "{sys.executable}" "$@"\n')
-            tool("runpodctl", f'#!/bin/bash\necho "runpodctl $*" >> "{calls}"\n')
+            if ctl:
+                tool("runpodctl", f'#!/bin/bash\necho "runpodctl $*" >> "{calls}"\n')
             tool("apt-get", "#!/bin/bash\n")
             if tar:
                 tool("tar", tar)
@@ -679,9 +856,12 @@ class SessionScript(unittest.TestCase):
                     os.killpg(p.pid, signal.SIGKILL); p.wait(); sys.exit(124)
                 '''))
             limit = int(B.Budget().minutes * 60)
-            env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "HOME": str(d),
+            # Only the system's folders after the stand-ins, so no real runpodctl is ever found.
+            env = {**os.environ, "PATH": f"{b}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(d),
                    "HF_HOME": "/workspace/hf", "UV_CACHE_DIR": "/workspace/uv",   # the image's
-                   "RUNPOD_POD_ID": "pod1", "PAUSE": "0", "SESSION_START": str(int(time.time()) - limit + left)}
+                   "RUNPOD_POD_ID": "pod1", "RUNPOD_API_KEY": key, "STOP_API": self.api.url,
+                   "STOP_WAIT_S": "0", "PAUSE": "0",
+                   "SESSION_START": str(int(time.time()) - limit + left)}
             r = subprocess.run(["bash", str(m / "session.sh")], env=env, capture_output=True,
                                text=True, timeout=60)
             self.kept = sorted(p.name for p in m.glob("*.tgz"))
@@ -690,7 +870,8 @@ class SessionScript(unittest.TestCase):
     def test_finished(self):
         r, calls = self.go("exit 0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(calls.count("runpodctl stop pod pod1"), 1)
+        self.assertEqual((self.api.stops(), calls.count("runpodctl")), (1, 0))
+        self.assertEqual(self.api.pod["name"], "aie-ch08-l4-e")     # only a failure changes it
         self.assertEqual(self.kept, ["ch08-results.tgz"])
         self.assertNotIn("=/workspace", calls)            # no download lands on the small volume
         self.assertLess(calls.index("run.py prepare"), calls.index(" all"))
@@ -710,7 +891,7 @@ class SessionScript(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("sglang did not install", r.stdout)
         self.assertNotIn(" all", calls)
-        self.assertIn("runpodctl stop pod pod1", calls)
+        self.assertEqual(self.api.stops(), 1)
 
     def test_without_tensorrt_llm_the_session_goes_on(self):
         r, calls = self.go("exit 0", uv='case "$*" in *tensorrt_llm==*) exit 2;; esac')
@@ -719,20 +900,43 @@ class SessionScript(unittest.TestCase):
         self.assertIn(" all", calls)
 
     def test_smoke_fails(self):
-        r, calls = self.go('case "$*" in *" all") exit 1;; esac')
+        """The reason is off the pod before the stop, with nobody copying."""
+        r, calls = self.go('case "$*" in *" all") mkdir -p results; echo \'{"arms": {"sglang": '
+                           '{"ok": false, "error": "out of memory"}}}\' > results/smoke.json; '
+                           'exit 1;; esac')
         self.assertEqual(r.returncode, 1)
+        self.assertIn("FAILED: smoke sglang: out of memory", self.api.pod["name"])
+        done = [c for c, code in self.api.calls if code == 200]
+        self.assertLess(done.index("name"), done.index("stop"))
+        self.assertEqual(self.api.stops(), 1)
+
+    def test_a_reason_that_cannot_be_sent_still_stops_the_pod(self):
+        r, _ = self.go('case "$*" in *" all") exit 1;; esac', refuse=("stopAt", "name"))
+        self.assertIn("not sent", r.stdout)
+        self.assertEqual(self.api.stops(), 1)
+
+    def test_the_stop_without_runpodctl_and_the_stop_with_it(self):
+        self.go("exit 0", ctl=False)
+        self.assertEqual(self.api.stops(), 1)
+        _, calls = self.go("exit 0", refuse=("stop",))      # the API says no: the second way
         self.assertIn("runpodctl stop pod pod1", calls)
+
+    def test_a_pod_that_cannot_stop_itself_installs_nothing(self):
+        r, calls = self.go("exit 0", key="wrong", ctl=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot stop itself", r.stdout)
+        self.assertNotIn("uv", calls)
 
     def test_vllm_does_not_install(self):
         r, calls = self.go('case "$*" in *prepare*) exit 1;; esac')
         self.assertEqual(r.returncode, 1)
         self.assertNotIn(" all", calls)
-        self.assertIn("runpodctl stop pod pod1", calls)
+        self.assertEqual(self.api.stops(), 1)
 
     def test_something_hangs(self):
         r, calls = self.go('case "$*" in *" all") sleep 50;; esac', left=4)
         self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
-        self.assertIn("runpodctl stop pod pod1", calls)
+        self.assertEqual(self.api.stops(), 1)
 
     def test_off_the_volume_nothing_starts(self):
         """A stopped pod erases every place but its volume, so nothing runs, or stops, there."""
@@ -746,12 +950,12 @@ class SessionScript(unittest.TestCase):
     def test_a_failed_archive_still_stops_the_pod(self):
         r, calls = self.go("exit 0", tar="#!/bin/bash\nexit 1\n")
         self.assertIn("the results are the files in", r.stdout)
-        self.assertIn("runpodctl stop pod pod1", calls)
+        self.assertEqual(self.api.stops(), 1)
 
     def test_no_time_left(self):
         r, calls = self.go("exit 0", left=-5)
         self.assertNotIn("uv", calls)
-        self.assertIn("runpodctl stop pod pod1", calls)
+        self.assertEqual(self.api.stops(), 1)
 
 
 if __name__ == "__main__":

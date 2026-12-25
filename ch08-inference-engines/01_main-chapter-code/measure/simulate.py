@@ -59,6 +59,7 @@ class Card:
       no_long        engines that refuse a prompt over 32,768 tokens
       missing        engines whose command is not installed
       no_start       configuration names that exit during their start
+      no_memory      configuration names whose start runs out of the card's memory
       short_answer   engines that stop an answer early
       pool           {engine: tokens}, in place of OWN_POOL
       tier_uncounted the host tier's hits are left out of the cached tokens
@@ -88,6 +89,11 @@ class Card:
         self.starts.append(c.name)
         if c.name in self.faults.get("no_start", ()):
             raise E.StartFailed({"first_error_line": "simulated: the start was refused"})
+        if c.name in self.faults.get("no_memory", ()):
+            line = "torch.OutOfMemoryError: CUDA out of memory. simulated"
+            E.LOGS.mkdir(parents=True, exist_ok=True)
+            (E.LOGS / f"{c.name}.log").write_text(line + "\n", encoding="utf-8")
+            raise E.StartFailed({"first_error_line": line, "log": f"{c.name}.log"})
         server = Server(self, c)
         E.LOGS.mkdir(parents=True, exist_ok=True)
         log = E.LOGS / f"{c.name}.log"
